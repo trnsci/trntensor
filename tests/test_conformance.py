@@ -1083,6 +1083,38 @@ def test_cp_decompose_seeded_determinism():
     assert all(same_bits(a, b) for a, b in zip(f1, f2, strict=True)) and same_bits(w1, w2)
 
 
+def _cp_seeded(t, seeding, **kw):
+    if seeding == "generator":
+        return tt.cp_decompose(t, 2, generator=torch.Generator().manual_seed(5), **kw)
+    torch.manual_seed(5)
+    return tt.cp_decompose(t, 2, **kw)
+
+
+@pytest.mark.parametrize("nonneg", [False, True])
+@pytest.mark.parametrize("seeding", ["manual_seed", "generator"])
+def test_cp_decompose_seeded_init_determinism(seeding, nonneg):
+    # The initial factors are drawn on the host from a CPU generator (#146):
+    # on any device a seeded call starts from the host draw, bit for bit
+    # (max_iter=0 returns the initial factors and unit weights).
+    x = torch.rand(4, 5, 3, generator=torch.Generator().manual_seed(40))
+    f_dev, w_dev = _cp_seeded(d(x), seeding, max_iter=0, nonneg=nonneg)
+    f_host, w_host = _cp_seeded(x, seeding, max_iter=0, nonneg=nonneg)
+    assert all(f.device.type == DEV.type for f in f_dev)
+    assert all(same_bits(a, b) for a, b in zip(f_dev, f_host, strict=True))
+    assert same_bits(w_dev, w_host)
+
+
+@pytest.mark.parametrize("nonneg", [False, True])
+def test_cp_decompose_generator_determinism(nonneg):
+    # generator= is as reproducible as torch.manual_seed, and gives its result.
+    x = torch.rand(4, 5, 3, generator=torch.Generator().manual_seed(41))
+    f1, w1 = _cp_seeded(d(x), "generator", max_iter=20, nonneg=nonneg)
+    f2, w2 = _cp_seeded(d(x), "generator", max_iter=20, nonneg=nonneg)
+    f3, w3 = _cp_seeded(d(x), "manual_seed", max_iter=20, nonneg=nonneg)
+    for fa, wa in ((f2, w2), (f3, w3)):
+        assert all(same_bits(a, b) for a, b in zip(f1, fa, strict=True)) and same_bits(w1, wa)
+
+
 # --------------------------------------------------------------------------- #
 # 11. multi_einsum, sharding, plans, transfer helpers                           #
 # --------------------------------------------------------------------------- #

@@ -43,6 +43,8 @@ def cp_decompose(
     tol: float = 1e-6,
     nonneg: bool = False,
     factors: list[torch.Tensor] | None = None,
+    *,
+    generator: torch.Generator | None = None,
 ) -> tuple[list[torch.Tensor], torch.Tensor]:
     """CP decomposition via alternating least squares (ALS) or multiplicative updates.
 
@@ -58,6 +60,18 @@ def cp_decompose(
         factors: Optional warm-start factor matrices, one per mode, each of shape
             ``(tensor.shape[k], rank)``. When provided the random initialization
             step is skipped. Works with or without ``nonneg``.
+        generator: Optional CPU ``torch.Generator`` for the random initial
+            factors. Without it they come from the default CPU generator, so
+            ``torch.manual_seed`` makes a call reproducible. Ignored when
+            ``factors`` is given.
+
+    The random initial factors are drawn on the host, from a CPU generator,
+    and then moved to ``tensor``'s device; the device RNG is never used
+    (#146). On the ``neuron`` device the first device ``torch.rand`` /
+    ``torch.randn`` in a process is not reproducible under
+    ``torch.manual_seed``. A seeded call therefore starts from the same
+    factors, bit for bit, on every device, and host results are unchanged
+    (the same draws from the same generator as before).
 
     The factors are computed in ``tensor``'s dtype and on its device. Complex
     input is supported (not with ``nonneg``): the model is unconjugated,
@@ -76,6 +90,13 @@ def cp_decompose(
     real_dtype = tensor.real.dtype if tensor.is_complex() else dtype
     if nonneg and tensor.is_complex():
         raise ValueError("cp_decompose(nonneg=True) needs real input, got complex")
+    if generator is not None and (
+        not isinstance(generator, torch.Generator) or generator.device.type != "cpu"
+    ):
+        raise ValueError(
+            "cp_decompose(generator=) needs a CPU torch.Generator (the initial factors "
+            f"are drawn on the host), got {generator!r}"
+        )
 
     if factors is not None:
         # Warm-start: validate and clone so we don't mutate caller's tensors
@@ -92,13 +113,8 @@ def cp_decompose(
         factors = [f.to(dtype=dtype, device=device, copy=True) for f in factors]
         if nonneg:
             factors = [f.clamp(min=1e-10) for f in factors]
-    elif nonneg:
-        factors = [torch.rand(s, rank, dtype=dtype, device=device).clamp(min=1e-10) for s in shape]
     else:
-        factors = [torch.randn(s, rank, dtype=dtype, device=device) for s in shape]
-        for k in range(ndim):
-            norms = torch.linalg.norm(factors[k], dim=0, keepdim=True)
-            factors[k] = factors[k] / (norms + 1e-10)
+        factors = _cp_initial_factors(shape, rank, dtype, device, nonneg, generator)
 
     weights = torch.ones(rank, dtype=real_dtype, device=device)
 
@@ -135,6 +151,32 @@ def cp_decompose(
             break
 
     return factors, weights
+
+
+def _cp_initial_factors(
+    shape: torch.Size,
+    rank: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    nonneg: bool,
+    generator: torch.Generator | None,
+) -> list[torch.Tensor]:
+    """Random starting factors for :func:`cp_decompose`, drawn on the host (#146).
+
+    ``torch.rand`` (``nonneg``, clamped to ``1e-10``) or ``torch.randn``
+    (columns normalized), in ``dtype``, from ``generator`` or else the default
+    CPU generator, then moved to ``device``. The draws, their order and the
+    host ops are the ones the CPU path always made, so seeded host results are
+    unchanged. ``device="cpu"`` is explicit so that a default device set with
+    ``torch.set_default_device`` cannot move the draw onto the device RNG.
+    """
+    draw = torch.rand if nonneg else torch.randn
+    host = [draw(s, rank, dtype=dtype, device="cpu", generator=generator) for s in shape]
+    if nonneg:
+        host = [f.clamp(min=1e-10) for f in host]
+    else:
+        host = [f / (torch.linalg.norm(f, dim=0, keepdim=True) + 1e-10) for f in host]
+    return [f.to(device) for f in host]
 
 
 @_fp64_host_guard("cp_reconstruct")
