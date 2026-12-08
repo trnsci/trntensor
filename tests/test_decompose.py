@@ -331,6 +331,129 @@ class TestCPExtended:
             assert (f >= 0).all()
 
 
+def _pre146_init(shape, rank, dtype, nonneg):
+    """``cp_decompose``'s random initial factors as drawn before #146 (verbatim,
+    on the host): ``torch.rand`` / ``torch.randn`` from the default generator."""
+    if nonneg:
+        return [torch.rand(s, rank, dtype=dtype).clamp(min=1e-10) for s in shape]
+    factors = [torch.randn(s, rank, dtype=dtype) for s in shape]
+    for k in range(len(shape)):
+        norms = torch.linalg.norm(factors[k], dim=0, keepdim=True)
+        factors[k] = factors[k] / (norms + 1e-10)
+    return factors
+
+
+def _same_bits(a, b):
+    """Same dtype, shape, device and bit pattern."""
+    if (a.dtype, a.shape, a.device) != (b.dtype, b.shape, b.device):
+        return False
+    a, b = (torch.view_as_real(t) if t.is_complex() else t for t in (a, b))
+    return torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
+class TestCPSeededInit:
+    """The random initial factors are drawn on the host, from a CPU generator (#146).
+
+    On the neuron device they came from the device RNG, whose first draw in a
+    process is not reproducible under ``torch.manual_seed``.
+    """
+
+    @pytest.mark.parametrize("nonneg", [False, True])
+    @pytest.mark.parametrize(
+        "dtype", [torch.float32, torch.float64, torch.complex64, torch.bfloat16]
+    )
+    def test_host_init_unchanged(self, dtype, nonneg):
+        """Seeded host init: the pre-#146 factors, bit for bit, and the same draws."""
+        if nonneg and dtype.is_complex:
+            pytest.skip("nonneg needs real input")
+        shape, rank = (4, 5, 3), 2
+        T = torch.rand(shape, generator=torch.Generator().manual_seed(146)).to(dtype)
+        torch.manual_seed(5)
+        ref = _pre146_init(shape, rank, dtype, nonneg)
+        ref_state = torch.get_rng_state()
+        torch.manual_seed(5)
+        factors, weights = trntensor.cp_decompose(T, rank, max_iter=0, nonneg=nonneg)
+        assert all(_same_bits(f, r) for f, r in zip(factors, ref, strict=True))
+        assert torch.equal(torch.get_rng_state(), ref_state)
+        assert torch.equal(weights, torch.ones(rank, dtype=T.real.dtype))
+
+    @pytest.mark.parametrize("nonneg", [False, True])
+    def test_seeded_run_unchanged(self, nonneg):
+        """A full seeded run equals a warm start from the pre-#146 init, bit for bit."""
+        shape, rank = (6, 5, 4), 3
+        T = torch.rand(shape, generator=torch.Generator().manual_seed(146))
+        torch.manual_seed(5)
+        init = _pre146_init(shape, rank, T.dtype, nonneg)
+        ref_f, ref_w = trntensor.cp_decompose(
+            T, rank, max_iter=10, tol=0.0, nonneg=nonneg, factors=init
+        )
+        torch.manual_seed(5)
+        f, w = trntensor.cp_decompose(T, rank, max_iter=10, tol=0.0, nonneg=nonneg)
+        assert all(_same_bits(a, b) for a, b in zip(f, ref_f, strict=True))
+        assert _same_bits(w, ref_w)
+
+    @pytest.mark.parametrize("nonneg", [False, True])
+    def test_generator_matches_manual_seed(self, nonneg):
+        """``generator=`` gives the ``torch.manual_seed`` result and leaves the
+        global generator alone."""
+        T = torch.rand(4, 5, 3, generator=torch.Generator().manual_seed(146))
+        torch.manual_seed(0)
+        state = torch.get_rng_state()
+        g = torch.Generator().manual_seed(5)
+        f1, w1 = trntensor.cp_decompose(T, 2, max_iter=5, nonneg=nonneg, generator=g)
+        assert torch.equal(torch.get_rng_state(), state)
+        torch.manual_seed(5)
+        f2, w2 = trntensor.cp_decompose(T, 2, max_iter=5, nonneg=nonneg)
+        assert all(_same_bits(a, b) for a, b in zip(f1, f2, strict=True))
+        assert _same_bits(w1, w2)
+
+    def test_generator_unused_with_warm_start(self):
+        T = torch.rand(4, 5, 3)
+        init = [torch.rand(s, 2) for s in T.shape]
+        g = torch.Generator().manual_seed(5)
+        g_state = g.get_state()
+        trntensor.cp_decompose(T, 2, max_iter=2, factors=init, generator=g)
+        assert torch.equal(g.get_state(), g_state)
+
+    def test_generator_must_be_a_cpu_generator(self):
+        from unittest import mock
+
+        T = torch.rand(4, 5, 3)
+        with pytest.raises(ValueError, match="CPU torch.Generator"):
+            trntensor.cp_decompose(T, 2, generator=5)
+        device_gen = mock.create_autospec(torch.Generator, instance=True)
+        device_gen.device = torch.device("meta")  # stands in for a device generator
+        with pytest.raises(ValueError, match="CPU torch.Generator"):
+            trntensor.cp_decompose(T, 2, generator=device_gen)
+
+    def test_device_input_draws_on_host(self):
+        """A non-CPU input draws its initial factors from the CPU generator, the
+        same draws as a host input. ``meta`` stands in for the neuron device:
+        before #146 its draws went to the device and left the CPU generator alone."""
+        T = torch.rand(4, 5, 3)
+        torch.manual_seed(5)
+        trntensor.cp_decompose(T, 2, max_iter=0)
+        host_state = torch.get_rng_state()
+        torch.manual_seed(5)
+        seeded_state = torch.get_rng_state()
+        factors, weights = trntensor.cp_decompose(T.to("meta"), 2, max_iter=0)
+        assert all(f.device.type == "meta" for f in factors)
+        assert weights.device.type == "meta"
+        assert torch.equal(torch.get_rng_state(), host_state)
+        assert not torch.equal(host_state, seeded_state)
+
+    def test_default_device_does_not_move_the_draw(self):
+        """``torch.set_default_device`` / ``with torch.device(...)`` does not move
+        the draw off the host (it would put it on the device RNG)."""
+        T = torch.rand(4, 5, 3)
+        torch.manual_seed(5)
+        ref, _ = trntensor.cp_decompose(T, 2, max_iter=0)
+        torch.manual_seed(5)
+        with torch.device("meta"):
+            got, _ = trntensor.cp_decompose(T, 2, max_iter=0)
+        assert all(_same_bits(a, b) for a, b in zip(got, ref, strict=True))
+
+
 class TestComplexTuckerTT:
     """Complex tensors: the Tucker core must use U^H, not U^T (audit 3)."""
 

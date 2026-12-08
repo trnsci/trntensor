@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`cp_decompose`: seeded runs on the neuron device were not reproducible**
+  (#146). The random initial factors were drawn with `torch.rand` /
+  `torch.randn` on the input's device, so on the `neuron` device they came
+  from the device RNG. The first device draw in a process is not reproducible
+  under `torch.manual_seed`, and two seeded calls started from different
+  factors: `test_cp_decompose_seeded_determinism` failed in 165 of 165
+  window-9 soak runs on Trn2 whenever it was the first device-RNG use in the
+  process (alone, or under `-k determinism`).
+  - The initial factors are now drawn on the host, from a CPU generator, and
+    then moved to the device. A seeded call starts from the same factors, bit
+    for bit, on the host and on the device.
+  - Host results are unchanged: the same draws from the same (default CPU)
+    generator, in the same order. Checked bitwise before and after on 936
+    seeded configurations (6 dtypes, `nonneg` on and off, 2-4 modes, ranks
+    1-3, `max_iter` 0/1/20, two back-to-back calls, and the global RNG state
+    after them).
+  - New keyword `generator=`: a CPU `torch.Generator` for the initial
+    factors, so a call can be reproducible without the global seed. A
+    non-CPU generator raises `ValueError`.
+  - No other decomposition draws random numbers: `tucker_decompose` (HOSVD)
+    and `tt_decompose` (TT-SVD) are deterministic.
+
 ## [0.27.0] — 2026-11-28
 
 ### Added
