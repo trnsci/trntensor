@@ -545,6 +545,39 @@ class TestNoLazyConjToMatmul:
             trntensor.cp_decompose(x, rank=2, max_iter=3)
         assert m.seen == []
 
+    @pytest.mark.parametrize(
+        "subscripts,make",
+        [
+            ("ki,kj->ij", lambda a, b, u, x: (a.conj(), b)),
+            ("ij,jk->ik", lambda a, b, u, x: (a.mH, b)),
+            ("ki,kj->ij", lambda a, b, u, x: (a, b.conj())),
+            ("abc,ai,bj->ijc", lambda a, b, u, x: (x, u.conj(), u.conj())),
+        ],
+    )
+    @pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+    def test_einsum_conj_operands(self, subscripts, make, dtype):
+        """trntensor.einsum with lazy-conj operands: no conj view reaches a
+        matmul, and the result matches torch.einsum (conjugated)."""
+        g = torch.Generator().manual_seed(6)
+        a = torch.randn(6, 4, generator=g, dtype=dtype)
+        b = torch.randn(6, 3, generator=g, dtype=dtype)
+        u = torch.randn(5, 3, generator=g, dtype=dtype)
+        x = torch.randn(5, 5, 2, generator=g, dtype=dtype)
+        ops = make(a, b, u, x)
+        with _NoConjViews() as m:
+            out = trntensor.einsum(subscripts, *ops)
+        assert m.seen == []
+        ref = torch.einsum(subscripts, *(o.resolve_conj() for o in ops))
+        tol = 1e-5 if dtype == torch.complex64 else 1e-12
+        torch.testing.assert_close(out, ref, rtol=tol, atol=tol)
+
+    def test_einsum_real_operands_not_copied(self):
+        """resolve_conj() on a real (or non-conj) operand is the operand itself."""
+        r = torch.randn(4, 3)
+        assert r.resolve_conj().data_ptr() == r.data_ptr()
+        c = torch.randn(4, 3, dtype=torch.complex64)
+        assert c.resolve_conj().data_ptr() == c.data_ptr()
+
     def test_real_mH_is_no_copy(self):
         from trntensor.decompose import _conj, _mH
 
