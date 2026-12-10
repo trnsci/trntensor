@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.2] — 2026-12-10
+
 ### Fixed
 
 - **`einsum` with lazy-conjugate operands is no longer silently wrong on the
