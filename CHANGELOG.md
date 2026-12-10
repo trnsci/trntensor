@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`einsum` with lazy-conjugate operands is no longer silently wrong on the
+  neuron device (#150).** An operand such as `x.conj()` or `x.mH` carried its
+  conj bit into the contraction, and device matmul ignores that bit
+  (aws-neuron/aws-neuron-sdk#1455, still reproducible on SDK 2.34), so the
+  result came back unconjugated. `einsum` now calls `resolve_conj()` on each
+  operand, which is free for tensors without the conj bit. This is the #89
+  treatment, applied at the public entry point.
+
 ## [0.27.1] — 2026-12-09
 
 ### Fixed
