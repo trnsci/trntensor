@@ -11,7 +11,7 @@ For DF-MP2, the natural expression `einsum("ap,bp->ab", B[i], B[j])` is clearer 
 ```bash
 pip install trntensor
 
-# Trn2/Trn3 with TorchNeuron (native PyTorch, Neuron SDK 2.33+)
+# Trn2/Trn3 with TorchNeuron (native PyTorch, Neuron SDK 2.34+)
 pip install "trntensor[torchneuron]" --extra-index-url https://pip.repos.neuron.amazonaws.com
 
 # Trn1 / PyTorch-XLA lineage
