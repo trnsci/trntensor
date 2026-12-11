@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Device conformance: with the suite's floor at SDK 2.34 (#153), the
+  `complex-linalg` `DEVICE_KNOWN` category is gone (#130). Complex
+  `aten::_linalg_svd` / `_linalg_solve_ex` work on the device on 2.34: all 9
+  complex Tucker / TT-SVD / CP cases passed in window 10.5 at LNC 2 and 1. The
+  remaining rule matches that run case for case (1 xfailed, 0 XPASS).
+
 ## [0.28.0] — 2026-12-11
 
 ### Changed

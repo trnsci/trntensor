@@ -21,13 +21,14 @@ def _node(name, **params):
 @pytest.mark.parametrize(
     "name,params,cat",
     [
-        ("test_tucker", {"dtype": torch.complex64}, "complex-linalg"),
-        ("test_tucker", {"dtype": torch.complex128}, "complex-linalg"),
+        # SDK 2.34: complex SVD and solve work on the device (#130).
+        ("test_tucker", {"dtype": torch.complex64}, None),
+        ("test_tucker", {"dtype": torch.complex128}, None),
         ("test_tucker", {"dtype": torch.float32}, None),
         ("test_tucker", {"dtype": torch.float64}, None),
-        ("test_tt_svd_error_bound", {"dtype": torch.complex64, "max_rank": 64}, "complex-linalg"),
+        ("test_tt_svd_error_bound", {"dtype": torch.complex64, "max_rank": 64}, None),
         ("test_tt_svd_error_bound", {"dtype": torch.float32, "max_rank": 2}, None),
-        ("test_cp_decompose_non_fp32", {"dtype": torch.complex128, "warm": True}, "complex-linalg"),
+        ("test_cp_decompose_non_fp32", {"dtype": torch.complex128, "warm": True}, None),
         ("test_cp_decompose_non_fp32", {"dtype": torch.float64, "warm": False}, None),
         ("test_cp_reconstruct_formula", {}, "device-fp64"),
         ("test_einsum_matmul", {"dtype": torch.complex64}, None),
@@ -40,8 +41,8 @@ def test_device_known_category(name, params, cat):
 
 
 def test_expect_category_and_summary():
-    known = "[device-known:complex-linalg] trnsci/trntensor#130: complex svd"
-    assert _expect_category(known) == "complex-linalg"
+    known = "[device-known:device-fp64] trnsci/trntensor#136: fp32 precision"
+    assert _expect_category(known) == "device-fp64"
     assert _expect_category("trnsci/trntensor#1: pending fix") == "other xfail"
     rep = SimpleNamespace
     stats = {
@@ -52,6 +53,6 @@ def test_expect_category_and_summary():
     }
     s = _expect_summary(stats)
     assert s["passed"] == 1
-    assert s["xfailed"] == {"complex-linalg": ["b"]}
-    assert s["xpassed"] == {"complex-linalg": ["c"]}
+    assert s["xfailed"] == {"device-fp64": ["b"]}
+    assert s["xpassed"] == {"device-fp64": ["c"]}
     assert s["new_failures"] == ["d"]
