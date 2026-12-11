@@ -85,7 +85,7 @@ trnsci suite's float64 policy (#92):
 On Neuron hardware, kernels run on one of two `torch-neuronx` lineages,
 detected on the first kernel launch (never at import):
 
-- **Native (TorchNeuron, Trn2/Trn3, Neuron SDK 2.33+)** — chosen when
+- **Native (TorchNeuron, Trn2/Trn3, Neuron SDK 2.34+)** — chosen when
   `torch_neuronx` exports `nki_op` and a `neuron` device is available
   (`torch_neuronx.device_count() > 0`). Each kernel is a PyTorch custom op
   on `device="neuron"`, also callable directly and inside
