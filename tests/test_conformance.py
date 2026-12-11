@@ -82,18 +82,14 @@ def _conformance_backend(pytestconfig):
 # cases and must pass them. The summary at the end of a device run, and
 # scripts/conformance_expect.py, count them by category.
 DEVICE_KNOWN = {
-    "complex-linalg": (
-        "trnsci/trntensor#130",
-        "complex aten::_linalg_svd / _linalg_solve_ex are unsupported on the neuron device",
-    ),
     "device-fp64": (
         "trnsci/trntensor#136",
         "device float64 under explicit nki computes at fp32 precision (suite fp64 policy)",
     ),
 }
 
-# Tests whose complex-dtype cases need a complex SVD or solve on device.
-_COMPLEX_LINALG_TESTS = {"test_tucker", "test_tt_svd_error_bound", "test_cp_decompose_non_fp32"}
+# SDK 2.34 (the floor since trnsci/trnsci#205) runs complex SVD and solve on
+# the device: the 9 former `complex-linalg` cases passed in window 10.5 (#130).
 # Tests that check a float64 case at a float64 tolerance without a dtype parameter.
 _FP64_TOLERANCE_TESTS = {"test_cp_reconstruct_formula"}
 
@@ -101,11 +97,6 @@ _FP64_TOLERANCE_TESTS = {"test_cp_reconstruct_formula"}
 def _device_known_category(node):
     """The DEVICE_KNOWN category of a collected conformance case, or None."""
     name = getattr(node, "originalname", None) or node.name.split("[")[0]
-    callspec = getattr(node, "callspec", None)
-    params = callspec.params if callspec is not None else {}
-    dtype = params.get("dtype")
-    if name in _COMPLEX_LINALG_TESTS and isinstance(dtype, torch.dtype) and dtype.is_complex:
-        return "complex-linalg"
     if name in _FP64_TOLERANCE_TESTS:
         return "device-fp64"
     return None
