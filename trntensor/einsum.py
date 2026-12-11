@@ -167,6 +167,12 @@ def einsum(
             "einsum(): functions with out=... arguments don't support automatic "
             "differentiation, but one of the arguments requires grad."
         )
+    # A lazy conjugate view (``x.conj()``, ``x.mH``) keeps its conj bit into
+    # the contraction, and matmul on the neuron device ignores that bit
+    # (aws-neuron/aws-neuron-sdk#1455; still so on SDK 2.34), so the result
+    # would be silently unconjugated. Materialise it; for any other tensor
+    # resolve_conj() returns the tensor itself.
+    operands = tuple(op.resolve_conj() if isinstance(op, torch.Tensor) else op for op in operands)
     target = _resolve_dtype(dtype)
     if target is not None:
         operands = tuple(op.to(target) for op in operands)

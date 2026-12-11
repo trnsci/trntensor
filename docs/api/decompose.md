@@ -7,7 +7,7 @@ tensors, and DMRG-style high-dimensional compression.
 
 ## CP (PARAFAC)
 
-### `cp_decompose(tensor, rank, *, max_iter=100, tol=1e-6, nonneg=False, factors=None) -> (factors, weights)`
+### `cp_decompose(tensor, rank, *, max_iter=100, tol=1e-6, nonneg=False, factors=None, generator=None) -> (factors, weights)`
 
 Decompose a tensor as `T ≈ Σ_r w_r · a_r ⊗ b_r ⊗ c_r ⊗ ...` via
 alternating least squares (ALS).
@@ -23,6 +23,14 @@ alternating least squares (ALS).
 | `tol` | `1e-6` | Relative reconstruction-error convergence threshold |
 | `nonneg` | `False` | Enforce non-negative factors via multiplicative updates |
 | `factors` | `None` | Warm-start factor matrices; list of `(I_k, R)` tensors, one per mode — skips random initialization |
+| `generator` | `None` | CPU `torch.Generator` for the random initial factors; default: the default CPU generator (`torch.manual_seed`) |
+
+The random initial factors are drawn on the host from a CPU generator and
+then moved to the input's device; the device RNG is never used. A seeded
+call (`torch.manual_seed(s)` or `generator=torch.Generator().manual_seed(s)`)
+therefore starts from the same factors, bit for bit, on the host and on the
+`neuron` device, where the first device `torch.rand` / `torch.randn` in a
+process is not reproducible under `torch.manual_seed` (#146).
 
 ```python
 # Standard CP decomposition
@@ -36,6 +44,9 @@ factors_nn, weights_nn = trntensor.cp_decompose(T, rank=8, nonneg=True)
 factors_new, weights_new = trntensor.cp_decompose(
     T, rank=9, factors=prev_factors + [torch.randn(I, 1)]
 )
+
+# Reproducible without touching the global RNG
+factors_g, weights_g = trntensor.cp_decompose(T, rank=8, generator=torch.Generator().manual_seed(5))
 
 # nonneg and warm-start compose
 factors_ws, weights_ws = trntensor.cp_decompose(T, rank=8, nonneg=True, factors=seed_factors)
