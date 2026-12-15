@@ -488,9 +488,33 @@ def _ao_to_mo_contiguous_lhs(
     return mm(C_vir.T.contiguous().expand(nocc, nvir, nbasis), half)
 
 
-# Bytes of gathered packed rows the aten df_exchange path materialises at
-# once (one block of ν rows of the square).
+# Bytes per aux (P) block on the aten df_exchange path (#157): the block's
+# gathered square (nbasis·nbasis·w) and its half-transformed X block
+# (nbasis·nocc·w) each stay within this, so the working set does not grow
+# with naux. (It used to bound ν blocks of the gathered square, whose X
+# blocks were then concatenated into the full nbasis·nocc·naux X.)
 _DF_K_GATHER_BYTES = 1 << 30
+
+
+def _df_k_blocks(nbasis: int, nocc: int, naux: int, itemsize: int) -> tuple[int, int]:
+    """``(w, nv)`` for :func:`_aten_df_exchange`: aux columns per block, and ν
+    rows per gather within a block.
+
+    ``w`` is the widest that keeps ``nbasis · max(nbasis, nocc) · w`` elements
+    within ``_DF_K_GATHER_BYTES``, evened out over the blocks that takes
+    (alkane30, 730 / 730 / 3526 fp32: 8 blocks of 441, the last one 439).
+    ``nv`` covers all of ν unless one aux column alone passes the budget
+    (``nbasis`` above ~16k at fp32); then the gather is split by ν as well.
+    A pure function of the shapes, so the summation order, and the bits of
+    K, never depend on the data, the device or the device count.
+    """
+    budget = _DF_K_GATHER_BYTES
+    per_col = nbasis * max(nbasis, nocc, 1) * itemsize
+    wmax = max(1, budget // max(1, per_col))
+    nblk = max(1, -(-naux // wmax))
+    w = max(1, -(-naux // nblk))
+    nv = max(1, budget // max(1, nbasis * w * itemsize))
+    return w, nv
 
 
 @_fp64_host_guard("df_exchange")
@@ -520,9 +544,11 @@ def df_exchange(
       ``"auto"`` uses it for device-resident ``B`` when a tiling fits (see
       :func:`trntensor.nki.dispatch._df_exchange_route`).
       ``TRNTENSOR_DF_EXCHANGE=auto|trn2|aten`` overrides the choice.
-    - Otherwise (and on the host) an aten formulation: gather blocks of
-      rows of the square, half-transform them with one einsum into
-      ``(ν, i, P)`` order, and one GEMM ``K = Xm Xmᵀ``.
+    - Otherwise (and on the host) an aten formulation, blocked over the aux
+      index (#157): per block of aux columns, gather them into the square,
+      half-transform with one einsum into ``(ν, i, P)`` order and add one
+      GEMM ``X_b X_bᵀ`` to ``K``. One block's working set (about 1 GiB per
+      intermediate, ``_DF_K_GATHER_BYTES``) plus ``K``, at any naux and nocc.
 
     Parameters
     ----------
@@ -573,25 +599,51 @@ def df_exchange(
 
 
 def _aten_df_exchange(B: torch.Tensor, C_occ: torch.Tensor, alpha: float) -> torch.Tensor:
-    """``df_exchange`` in aten ops on ``B``'s device (exact up to rounding)."""
+    """``df_exchange`` in aten ops on ``B``'s device (exact up to rounding).
+
+    ``K = α Σ_b X_b X_bᵀ`` over blocks ``b`` of aux columns
+    (:func:`_df_k_blocks`), ``X_b[ν, i, P] = Σ_λ C[λ, i] B[λν, P]`` for the
+    block's ``P``. Per block, its columns of the packed rows are gathered into
+    the square, half-transformed with one einsum and added to ``K`` with one
+    GEMM; the blocks are added in order. The full ``X`` (``nbasis·nocc·naux``)
+    never exists (#157: at 730 / 730 / 3526 fp32 it was 7.5 GB, concatenated
+    on the device, and ran a 24 GB logical core out of HBM). When one block
+    covers naux the operations are those of the former single-GEMM form, bit
+    for bit.
+    """
     nbasis, nocc = C_occ.shape
     C = C_occ.to(B.dtype)
-    if B.dim() == 3:
-        X = torch.einsum("lvp,li->vip", B, C)
-    else:
+    naux = B.shape[-1]
+    w, nv = _df_k_blocks(nbasis, nocc, naux, B.element_size())
+    if B.dim() == 2:
         from .nki.dispatch import _tril_rows
 
-        naux = B.shape[1]
         rows = _tril_rows(nbasis).to(B.device)  # (ν, λ) -> packed row
-        nv = max(1, _DF_K_GATHER_BYTES // max(1, nbasis * naux * B.element_size()))
-        parts = []
-        for v0 in range(0, nbasis, nv):
-            v1 = min(nbasis, v0 + nv)
-            Bv = B.index_select(0, rows[v0:v1].reshape(-1)).reshape(v1 - v0, nbasis, naux)
-            parts.append(torch.einsum("vlp,li->vip", Bv, C))
-        X = parts[0] if len(parts) == 1 else torch.cat(parts)
-    Xm = X.reshape(nbasis, -1)
-    return torch.matmul(Xm, Xm.T) * alpha if alpha != 1.0 else torch.matmul(Xm, Xm.T)
+    K = None
+    for p0 in range(0, naux, w):
+        p1 = min(naux, p0 + w)
+        whole = p1 - p0 == naux
+        if B.dim() == 3:
+            Xb = torch.einsum("lvp,li->vip", B if whole else B[:, :, p0:p1], C)
+        else:
+            # A plain (exact) copy of the block's columns, so each gather reads
+            # contiguous rows; with one block, B is gathered as it is.
+            Bp = B if whole else B[:, p0:p1].contiguous()
+            parts = []
+            for v0 in range(0, nbasis, nv):
+                v1 = min(nbasis, v0 + nv)
+                Bv = Bp.index_select(0, rows[v0:v1].reshape(-1)).reshape(v1 - v0, nbasis, p1 - p0)
+                parts.append(torch.einsum("vlp,li->vip", Bv, C))
+            # Several parts only when one aux column alone passes the budget.
+            Xb = parts[0] if len(parts) == 1 else torch.cat(parts)
+            del Bp, parts
+        Xm = Xb.reshape(nbasis, -1)
+        Kb = torch.matmul(Xm, Xm.T)
+        del Xb, Xm
+        K = Kb if K is None else K + Kb
+    if K is None:  # naux == 0
+        K = B.new_zeros(nbasis, nbasis)
+    return K * alpha if alpha != 1.0 else K
 
 
 @_fp64_host_guard("df_coulomb")

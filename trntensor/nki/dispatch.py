@@ -2574,14 +2574,60 @@ _DF_EXCHANGE_CHOICES = ("auto", "trn2", "aten")
 _DF_EXCHANGE_MIN_MACS = 1.0e7
 
 
+# df_half_packed_kernel holds a 128-row aux tile's X for every orbital of
+# its launch in one PSUM bank (a moving free size of at most 512 fp32), so a
+# wider C_occ runs as equal groups of at most 512 columns (#157): K is a sum
+# over orbitals, and the groups chain through the SYRK's running partials.
+_DF_OCC_PER_LAUNCH = 512
+
+
+def _df_occ_groups(nocc: int) -> tuple[int, int]:
+    """``(groups, width)``: ``C_occ``'s columns as ``groups`` launch groups of
+    ``width`` orbitals, an even count (the SYRK splits it across programs) of
+    at most 512. ``groups · width - nocc`` zero orbitals pad the end. Up to
+    512 orbitals this is one group of ``nocc + nocc % 2``, as before (#157)."""
+    groups = max(1, -(-nocc // _DF_OCC_PER_LAUNCH))
+    width = -(-nocc // groups)
+    return groups, width + width % 2
+
+
+# Shapes whose df_exchange went to aten on a limit, reported once each under
+# TRNTENSOR_REQUIRE_NKI=1 (#157).
+_df_exchange_limit_noted: set[tuple] = set()
+
+
+def _note_df_exchange_limit(B: torch.Tensor, nocc: int, why: str) -> None:
+    """Under ``TRNTENSOR_REQUIRE_NKI=1``, say (once per shape per process) that a
+    limit sends this ``df_exchange`` call to aten. A warning, not an error: no
+    kernel failed, and the aten route computes the same K (#157)."""
+    if not _require_nki_now():
+        return
+    key = (tuple(B.shape), nocc)
+    if key in _df_exchange_limit_noted:
+        return
+    _df_exchange_limit_noted.add(key)
+    warnings.warn(
+        f"trntensor df_exchange: {why}. This call (packed B {tuple(B.shape)}, {nocc} "
+        "orbitals) runs the aten route on B's device. TRNTENSOR_REQUIRE_NKI=1 reports "
+        "this but does not raise it: no kernel failed. Shown once per shape per process.",
+        UserWarning,
+        stacklevel=4,
+    )
+
+
 def _df_exchange_route(B: torch.Tensor, nocc: int, nbasis: int) -> str:
     """'trn2' or 'aten' for :func:`trntensor.quantum.df_exchange` on packed ``B``.
 
-    'trn2' needs the native path, NKI in use, ``nocc ≤ 512`` and a kernel
-    tiling (``df_half_tiling``: an aux chunk width ≤ 512 and an SBUF fit).
-    Under ``"auto"`` it also needs ``B`` on the device and ``nocc·nbasis²·naux
-    ≥ _DF_EXCHANGE_MIN_MACS``; ``set_backend("nki")`` drops those two.
-    ``TRNTENSOR_DF_EXCHANGE=auto|trn2|aten`` overrides.
+    'trn2' needs the native path, NKI in use and a kernel tiling
+    (``df_half_tiling`` at the launch width of :func:`_df_occ_groups`: an aux
+    chunk width ≤ 512 and an SBUF fit). Under ``"auto"`` it also needs ``B``
+    on the device, ``nocc·nbasis²·naux ≥ _DF_EXCHANGE_MIN_MACS`` and
+    ``nocc ≤ 512``; ``set_backend("nki")`` drops those three. Above 512
+    orbitals the kernels run in column groups, which ``"auto"`` leaves to
+    aten until they are measured on the device (#157, #158).
+    ``TRNTENSOR_DF_EXCHANGE=auto|trn2|aten`` overrides. Under
+    ``TRNTENSOR_REQUIRE_NKI=1`` a call that ``"auto"`` would otherwise give
+    the kernels, sent to aten by the tiling or the 512-orbital limit, warns.
     """
     if not (_use_nki() and HAS_NKI) or not _on_native_path():
         return "aten"
@@ -2595,14 +2641,34 @@ def _df_exchange_route(B: torch.Tensor, nocc: int, nbasis: int) -> str:
     naux = B.shape[1]
     if naux == 0 or nocc == 0:  # nothing to tile (df_half_tiling divides by naux)
         return "aten"
-    if nocc > 512 or df_half_tiling(naux, _round_up(nbasis, TILE_K), nocc, B.shape[0]) is None:
-        return "aten"
-    if _nki_forced():
-        return "trn2"
-    if ("dfk", tuple(B.shape), nocc) in _native_kernel_failed:
-        return "aten"
+    groups, width = _df_occ_groups(nocc)
+    forced = _nki_forced()
     big = nocc * nbasis**2 * naux >= _DF_EXCHANGE_MIN_MACS
-    return "trn2" if big and B.device.type == _NEURON_DEVICE else "aten"
+    wanted = forced or (big and B.device.type == _NEURON_DEVICE)
+    if df_half_tiling(naux, _round_up(nbasis, TILE_K), width, B.shape[0]) is None:
+        if wanted:
+            _note_df_exchange_limit(
+                B,
+                nocc,
+                f"no df_half_packed_kernel tiling fits naux={naux}, nbasis={nbasis} at "
+                f"{width} orbitals per launch (SBUF budget, or gather indices past 31 bits)",
+            )
+        return "aten"
+    if forced:
+        return "trn2"
+    if ("dfk", tuple(B.shape), nocc) in _native_kernel_failed or not wanted:
+        return "aten"
+    if groups > 1:
+        _note_df_exchange_limit(
+            B,
+            nocc,
+            f"C_occ has {nocc} columns, over the {_DF_OCC_PER_LAUNCH} of one kernel launch, "
+            f'and "auto" does not yet run the kernels in column groups ({groups} of {width}; '
+            "not yet measured on the device, trnsci/trntensor#158). "
+            'TRNTENSOR_DF_EXCHANGE=trn2 or set_backend("nki") runs them',
+        )
+        return "aten"
+    return "trn2"
 
 
 def _df_k_banks() -> int:
@@ -2619,17 +2685,23 @@ def _nki_df_exchange(B: torch.Tensor, C_occ: torch.Tensor) -> torch.Tensor:
     even count with zero orbitals (the SYRK splits it across programs);
     naux is not padded: the chunks are ``tp`` wide (a divisor of naux or a
     128 multiple) and the last group's last chunk may be the short
-    ``naux mod tp`` one.
+    ``naux mod tp`` one. Over 512 orbitals each aux group runs the pair once
+    per column group of :func:`_df_occ_groups` (#157), in order, all into
+    the same running partials; up to 512 the launches are unchanged.
     """
     if not HAS_NKI:
         raise RuntimeError("NKI not available")
     npair, naux = B.shape
     nbasis, nocc = C_occ.shape
     nbp = _round_up(nbasis, TILE_K)
-    nop = nocc + nocc % 2
-    tiling = df_half_tiling(naux, nbp, nop, npair)
+    groups, width = _df_occ_groups(nocc)
+    nop = groups * width
+    tiling = df_half_tiling(naux, nbp, width, npair)
     if tiling is None:
-        raise ValueError(f"df_exchange: no kernel tiling for naux={naux}, nbasis={nbasis}")
+        raise ValueError(
+            f"df_exchange: no kernel tiling for naux={naux}, nbasis={nbasis}, "
+            f"{width} orbitals per launch"
+        )
     tp, nub, nvc = tiling
     tail = naux % tp
     if (nbp, nop) != (nbasis, nocc):
@@ -2637,6 +2709,11 @@ def _nki_df_exchange(B: torch.Tensor, C_occ: torch.Tensor) -> torch.Tensor:
         co[:nbasis, :nocc] = C_occ
         C_occ = co
     C_occ = C_occ.contiguous()
+    cols = (
+        [C_occ]
+        if groups == 1
+        else [C_occ[:, o0 : o0 + width].contiguous() for o0 in range(0, nop, width)]
+    )
     dev = B.device if B.device.type == _NEURON_DEVICE else None
     img = _df_gather_images(nbasis, nbp, naux, tp, nub, nvc, dev)
     npc = -(-naux // tp)
@@ -2647,9 +2724,10 @@ def _nki_df_exchange(B: torch.Tensor, C_occ: torch.Tensor) -> torch.Tensor:
     banks = _df_k_banks()
     for c0, c1 in df_groups(naux, tp, grp):
         kw = {"nub": nub, "tp": tp, "tail": tail if c1 == npc else 0}
-        xt = _launch(None, "df_half_packed", eri_v, img[c0:c1], C_occ, **kw)
-        kin = _launch(None, "df_exchange_syrk", xt, kin, banks=banks)
-        del xt
+        for co_g in cols:
+            xt = _launch(None, "df_half_packed", eri_v, img[c0:c1], co_g, **kw)
+            kin = _launch(None, "df_exchange_syrk", xt, kin, banks=banks)
+            del xt
     K = kin[0] + kin[1]
     return K[:nbasis, :nbasis] if nbp != nbasis else K
 

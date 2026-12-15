@@ -378,12 +378,15 @@ class TestNativeTrn2Kernels:
             (256, 41, 1206, 0, 512),  # 512 + 512 + 182, one launch
             (300, 33, 600, 1, 256),  # 256 + (256 + 88): the tail joins
             (200, 21, 1100, 2, 256),  # (256 + 256) + (256 + 256 + 76)
+            (128, 600, 128, 0, 0),  # #157: 2 column groups of 300
+            (200, 1025, 600, 1, 0),  # 3 column groups of 342 per aux group, 2 aux groups
         ],
     )
     def test_df_exchange_kernels_match_reference(self, monkeypatch, nbasis, nocc, naux, group, tp):
         """#60: gather + half transform + PSUM SYRK against the fp64 K,
         including odd nocc (padded), non-128 nbasis, partial aux tiles,
-        several launch groups and 128-multiple chunks with a short last one."""
+        several launch groups and 128-multiple chunks with a short last one;
+        over 512 orbitals, column groups chained into the same partials (#157)."""
         import trntensor
         from trntensor.nki import dispatch
 
@@ -403,6 +406,31 @@ class TestNativeTrn2Kernels:
         K = out.cpu().double()
         assert torch.equal(K, K.T)
         assert float((K - ref).abs().max() / ref.abs().max()) < 2e-6
+
+    def test_df_exchange_aten_blocked_on_device(self, monkeypatch):
+        """#157: the aten route on device-resident packed B, blocked over aux
+        columns (9 blocks of 62 here, one shape): K matches the host fp64 K,
+        stays on the device, and repeated calls give the same bits."""
+        import trntensor
+        import trntensor.quantum as q
+
+        monkeypatch.setenv("TRNTENSOR_DF_EXCHANGE", "aten")
+        nbasis, nocc, naux = 200, 200, 558
+        monkeypatch.setattr(q, "_DF_K_GATHER_BYTES", nbasis * nbasis * 4 * 64)
+        assert q._df_k_blocks(nbasis, nocc, naux, 4)[0] == 62
+        g = torch.Generator().manual_seed(157)
+        eri = torch.randn(nbasis, nbasis, naux, generator=g, dtype=torch.float64) * 0.1
+        eri = 0.5 * (eri + eri.transpose(0, 1))
+        C = torch.randn(nbasis, nocc, generator=g, dtype=torch.float64) / nbasis**0.5
+        B = trntensor.pack_tril(eri).float().to("neuron")
+        Cd = C.float().to("neuron")
+        K1 = trntensor.df_exchange(B, Cd, alpha=2.0)
+        K2 = trntensor.df_exchange(B, Cd, alpha=2.0)
+        assert K1.device.type == "neuron" and K1.shape == (nbasis, nbasis)
+        assert torch.equal(K1.cpu(), K2.cpu())
+        X = torch.einsum("li,lnP->inP", C, eri)
+        ref = 2.0 * torch.einsum("imP,inP->mn", X, X)
+        assert float((K1.cpu().double() - ref).abs().max() / ref.abs().max()) < 1e-5
 
     @pytest.mark.parametrize("nbasis,naux", [(64, 300), (250, 1206)])
     def test_df_coulomb_kernels_match_reference(self, nbasis, naux):
