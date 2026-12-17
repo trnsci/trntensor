@@ -106,10 +106,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `autograd.Function` on the XLA path and the simulator. They pass MLIR
     verification for trn1 and trn2 (LNC 1 and 2). In `nki.simulate` they
     match the fp64 PyTorch path to ≤ 2e-6 relative, and MACE at the
-    committed fixture. They are not yet validated on a device, so `"auto"`
-    leaves them off; `set_backend("nki")` or `TRNTENSOR_EDGE_NKI=1` selects
-    them. `tests/test_edge_neuron.py` holds the device checks and a timing
-    harness.
+    committed fixture. `"auto"` leaves them off; `set_backend("nki")` or
+    `TRNTENSOR_EDGE_NKI=1` selects them. `tests/test_edge_neuron.py` holds
+    the device checks and a timing harness.
+  - *Corrected 2026-12-17 (#145):* this entry first said the kernels were
+    not yet validated on a device. Trn2 window 8 (SDK 2.33.1) validated them
+    before this release: device correctness passes, also with the NKI trace
+    cache on, and reruns are bitwise identical
+    ([#142](https://github.com/trnsci/trntensor/pull/142#issuecomment-7202518067)).
+    `"auto"` still leaves them off. At the exemplar's sizes the compiled
+    regions are as fast as the kernels or faster, apart from SH at 1728
+    atoms, and the NKI edge-chain backward is 4.6× further from fp64 than
+    device aten.
   - New fixture `tests/fixtures/mace_mp0b2_edge.pt` (341 KiB), written by
     the exemplar's `check_fused.py --trntensor-fixture` from the public
     checkpoint.
