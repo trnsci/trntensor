@@ -15,6 +15,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   complex Tucker / TT-SVD / CP cases passed in window 10.5 at LNC 2 and 1. The
   remaining rule matches that run case for case (1 xfailed, 0 XPASS).
 
+### Fixed
+
+- **Device gathers from sources of more than 2^24 rows no longer raise a
+  spurious `index out of range` (#134).** torch-neuronx bounds-checks gather
+  indices in float32 (aws-neuron/aws-neuron-sdk#1468). An in-range index `i`
+  is rejected whenever `float32(i) >= float32(N)`, so a gather that touches
+  the last row or rows of such a source raised. The gather itself is exact.
+  - Affected: `pack_tril`, `df_coulomb`'s dense-`D` gather and
+    `stream.pack_density` (n² rows) past nbasis 4096; `unpack_tril`,
+    `df_coulomb`'s `J` unpack, `stream.unpack_packed` and `df_exchange`'s aten
+    route (npair rows) past nbasis 5792. None of these sizes is
+    device-resident today; they matter for large-basis DF-SCF.
+  - These gathers now go through one internal helper. On a device, a source of
+    more than 2^24 rows is gathered in fixed windows of 2^24 rows, with the
+    indices partitioned and rebased on the host. Sorted index sets (the packs)
+    gather one run per window and concatenate the runs. Unsorted ones (the
+    unpacks) gather the whole index set from each window that any index falls
+    in and merge the windows with `torch.where` and a host mask, so no device
+    index exceeds 2^24. The result is bitwise that of the single op.
+  - On the host, and on a device at 2^24 rows or fewer, the helper is the
+    single `index_select` it replaces, with the same ops and the same bits.
+  - `pack_density` builds its indices on the host when it windows.
+
 ## [0.28.0] — 2026-12-11
 
 ### Changed
