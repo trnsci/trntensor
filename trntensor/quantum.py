@@ -191,11 +191,110 @@ def _gather_in_blocks(t: torch.Tensor) -> bool:
     return t.device.type != "cpu"
 
 
+# torch-neuronx bounds-checks gather indices against the source length in
+# float32 (aws-neuron/aws-neuron-sdk#1468): an in-range index ``i`` is rejected
+# with "index out of range" whenever ``float32(i) >= float32(N)``. Every
+# integer up to 2^24 is exact in fp32, so a source of at most this many rows
+# along the gathered dim is safe. Past it, a gather that touches the last row
+# or rows raises (N = 2^24 + 4096: N-1; N = 2^25 + 8: N-1 and N-2), although
+# the gather itself is exact. Device gathers from longer sources are taken in
+# windows of this many rows, with the indices rebased into each window (#134).
+_GATHER_EXACT_ROWS = 1 << 24
+
+
+def _gather_in_windows(t: torch.Tensor) -> bool:
+    """Whether gathers from a long ``t`` are windowed (any non-CPU device; patched in tests)."""
+    return t.device.type != "cpu"
+
+
+def _gather_windowed(src: torch.Tensor, dim: int = 0) -> bool:
+    """Whether :func:`_safe_index_select` windows a gather along ``dim`` of ``src``."""
+    return src.shape[dim] > _GATHER_EXACT_ROWS and _gather_in_windows(src)
+
+
+def _safe_index_select(src: torch.Tensor, dim: int, idx: torch.Tensor) -> torch.Tensor:
+    """``src.index_select(dim, idx)``, also on a device past 2^24 rows (#134).
+
+    On the host, or for at most ``_GATHER_EXACT_ROWS`` rows along ``dim``, this
+    is that one op, with ``idx`` moved to ``src``'s device: the same launches
+    and the same bits as before. Longer device sources go to
+    :func:`_windowed_index_select`. ``idx`` may live on either device.
+    """
+    if not _gather_windowed(src, dim):
+        return src.index_select(dim, idx.to(src.device))
+    return _windowed_index_select(src, dim, idx)
+
+
+def _windowed_index_select(src: torch.Tensor, dim: int, idx: torch.Tensor) -> torch.Tensor:
+    """``src.index_select(dim, idx)`` in row windows of ``src`` (#134).
+
+    The windows are fixed: rows ``[w0, w0 + _GATHER_EXACT_ROWS)`` for ``w0 = 0,
+    _GATHER_EXACT_ROWS, ...``, so their number and bounds depend only on
+    ``src.shape[dim]``, never on the indices. Each window is gathered from
+    ``src.narrow(dim, w0, length)`` with indices rebased by ``w0``, so no
+    device gather sees an index or a length above 2^24.
+
+    The partition runs on the host. Every caller builds its indices there
+    (``pack_density`` too, once it windows); ``df_exchange``'s aten route
+    uploads its table for the one-op path, so its slices are copied back.
+    Two cases:
+
+    - **Window ids in order** (sorted indices: ``pack_tril``, the packed
+      density): each window's indices are one contiguous run of the output.
+      The runs are gathered separately and concatenated, so the rows are read
+      once.
+    - **Otherwise** (the unpacks, ``df_exchange``'s rows): every window that
+      any index falls in gathers the whole index set, clamped into the window,
+      and ``torch.where`` with a host mask keeps each position's own window.
+      There is no scatter, so the output positions (up to ``nbasis²``) never
+      reach a device index check either. ``torch.where`` selects, so the bits
+      are those of the one op; the cost is one full gather per touched window.
+
+    Out-of-range indices raise ``IndexError``, as ``index_select`` does.
+    """
+    dev = src.device
+    n = src.shape[dim]
+    if idx.dim() > 1 or idx.dtype not in (torch.int32, torch.int64) or idx.numel() == 0:
+        return src.index_select(dim, idx.to(dev))  # raises, or nothing to bound
+    h = idx.cpu().reshape(-1).to(torch.int64)
+    if int(h.min()) < 0 or int(h.max()) >= n:
+        raise IndexError("index out of range in self")
+    step = _GATHER_EXACT_ROWS
+    spans = [(w0, min(step, n - w0)) for w0 in range(0, n, step)]
+    win = torch.div(h, step, rounding_mode="floor")
+    counts = torch.bincount(win, minlength=len(spans)).tolist()
+    if bool((win[1:] >= win[:-1]).all()):
+        parts, s = [], 0
+        for (w0, length), c in zip(spans, counts, strict=True):
+            if c:
+                part_idx = (h[s : s + c] - w0).to(dev)
+                parts.append(src.narrow(dim, w0, length).index_select(dim, part_idx))
+                s += c
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim)
+    mask_shape = [1] * src.dim()
+    mask_shape[dim] = h.numel()
+    out = None
+    for k, ((w0, length), c) in enumerate(zip(spans, counts, strict=True)):
+        if not c:
+            continue
+        part_idx = (h - w0).clamp_(0, length - 1).to(dev)
+        part = src.narrow(dim, w0, length).index_select(dim, part_idx)
+        if out is None:
+            # The first touched window: later windows overwrite their positions.
+            out = part
+        else:
+            out = torch.where((win == k).reshape(mask_shape).to(dev), part, out)
+    return out
+
+
 def _index_select_rows(
     src: torch.Tensor, idx: torch.Tensor, what: str = "unpack_tril"
 ) -> torch.Tensor:
     """``src.index_select(0, idx)``, in blocks of at most ``_GATHER_MAX_BYTES``
-    of output on a device (#97), concatenated in order.
+    of output on a device (#97), concatenated in order. Each block goes
+    through :func:`_safe_index_select`, so a device ``src`` of more than 2^24
+    rows is gathered in row windows (#134). ``idx`` may live on either device;
+    it is uploaded once, or kept on the host for the windows.
 
     On the neuron device both the gather (``index_select`` / fancy indexing)
     and ``torch.cat`` round float64 to fp32 (measured on Trn2: rel err ~4e-8;
@@ -207,11 +306,12 @@ def _index_select_rows(
 
     if _fp64_host_devices(what, src.dtype, [src.device]) is not None:
         return src.cpu().index_select(0, idx.cpu()).to(src.device)
+    idx = idx.cpu() if _gather_windowed(src) else idx.to(src.device)
     row_bytes = math.prod(src.shape[1:]) * src.element_size()
     if not _gather_in_blocks(src) or idx.numel() * row_bytes <= _GATHER_MAX_BYTES:
-        return src.index_select(0, idx)
+        return _safe_index_select(src, 0, idx)
     step = max(1, _GATHER_MAX_BYTES // max(1, row_bytes))
-    blocks = [src.index_select(0, idx[i : i + step]) for i in range(0, idx.numel(), step)]
+    blocks = [_safe_index_select(src, 0, idx[i : i + step]) for i in range(0, idx.numel(), step)]
     return torch.cat(blocks)
 
 
@@ -222,12 +322,14 @@ def pack_tril(eri: torch.Tensor) -> torch.Tensor:
     nbasis(nbasis+1)/2``: PySCF's ``lib.pack_tril`` order (its ``_cderi``,
     ``(naux, npair)``, is the transpose) and ``trnblas.parallel.pack_tril``'s
     layout. Only the lower triangle is read; the input is assumed symmetric.
+    Past 2^24 rows of the square (nbasis > 4096) a device gather runs in row
+    windows (#134, :func:`_windowed_index_select`).
     """
     if eri.dim() != 3 or eri.shape[0] != eri.shape[1]:
         raise ValueError(f"eri must be (nbasis, nbasis, naux); got shape {tuple(eri.shape)}")
     n = eri.shape[0]
     r = torch.tril_indices(n, n)
-    rows = (r[0] * n + r[1]).to(eri.device)
+    rows = r[0] * n + r[1]  # host; _index_select_rows uploads it (or windows it, #134)
     return _index_select_rows(eri.reshape(n * n, eri.shape[2]), rows, "pack_tril")
 
 
@@ -239,7 +341,8 @@ def unpack_tril(eri_packed: torch.Tensor, nbasis: int) -> torch.Tensor:
     output over 4 GiB is silently wrong on the neuron device at LNC=1). Exact
     for fp32 and narrower; a float64 / complex128 input on the neuron device
     is gathered on the host under ``"auto"`` (device gathers round float64 to
-    fp32), see ``_index_select_rows``.
+    fp32), see ``_index_select_rows``. Past 2^24 packed rows (nbasis > 5792)
+    a device gather runs in row windows (#134, :func:`_windowed_index_select`).
     """
     npair, naux = eri_packed.shape
     if npair != nbasis * (nbasis + 1) // 2:
@@ -248,7 +351,7 @@ def unpack_tril(eri_packed: torch.Tensor, nbasis: int) -> torch.Tensor:
         )
     from .nki.dispatch import _tril_rows
 
-    idx = _tril_rows(nbasis).reshape(-1).to(eri_packed.device)
+    idx = _tril_rows(nbasis).reshape(-1)  # host; uploaded (or windowed) below
     return _index_select_rows(eri_packed, idx, "unpack_tril").reshape(nbasis, nbasis, naux)
 
 
@@ -587,7 +690,8 @@ def _aten_df_exchange(B: torch.Tensor, C_occ: torch.Tensor, alpha: float) -> tor
         parts = []
         for v0 in range(0, nbasis, nv):
             v1 = min(nbasis, v0 + nv)
-            Bv = B.index_select(0, rows[v0:v1].reshape(-1)).reshape(v1 - v0, nbasis, naux)
+            # npair > 2^24 rows (nbasis > 5792): windowed on a device (#134).
+            Bv = _safe_index_select(B, 0, rows[v0:v1].reshape(-1)).reshape(v1 - v0, nbasis, naux)
             parts.append(torch.einsum("vlp,li->vip", Bv, C))
         X = parts[0] if len(parts) == 1 else torch.cat(parts)
     Xm = X.reshape(nbasis, -1)
@@ -620,6 +724,10 @@ def df_coulomb(B: torch.Tensor, D: torch.Tensor) -> torch.Tensor:
       ``TRNTENSOR_DF_COULOMB=auto|trn2|aten`` overrides the choice.
     - Otherwise two GEMVs on ``B``'s device.
 
+    Packing a dense ``D`` (``nbasis²`` entries) and unpacking ``J`` (``npair``)
+    are element gathers on ``B``'s device; past 2^24 entries (nbasis > 4096 and
+    > 5792) a device gather runs in row windows (#134).
+
     Parameters
     ----------
     B : (npair, naux) or (naux, npair) tensor
@@ -647,9 +755,9 @@ def df_coulomb(B: torch.Tensor, D: torch.Tensor) -> torch.Tensor:
         nbasis = D.shape[0]
         B = _as_packed_rows(B, nbasis)
         r = torch.tril_indices(nbasis, nbasis)
-        lin = (r[0] * nbasis + r[1]).to(B.device)
+        lin = r[0] * nbasis + r[1]  # host: uploaded, or windowed past 2^24 (#134)
         w = torch.where(r[0] == r[1], 1.0, 2.0).to(B.dtype).to(B.device)
-        pw = D.to(B.device).reshape(-1).to(B.dtype).index_select(0, lin) * w
+        pw = _safe_index_select(D.to(B.device).reshape(-1).to(B.dtype), 0, lin) * w
     else:
         raise ValueError(f"D must be (nbasis, nbasis) or packed (npair,); got {tuple(D.shape)}")
     jp = None
@@ -670,4 +778,4 @@ def df_coulomb(B: torch.Tensor, D: torch.Tensor) -> torch.Tensor:
         jp = B @ (B.T @ pw)
     if D.dim() == 1:
         return jp
-    return jp.index_select(0, _tril_rows(nbasis).reshape(-1).to(B.device)).reshape(nbasis, nbasis)
+    return _safe_index_select(jp, 0, _tril_rows(nbasis).reshape(-1)).reshape(nbasis, nbasis)

@@ -343,3 +343,324 @@ class TestDeviceGatherBlocks:
         import trntensor.quantum as q
 
         assert q._GATHER_MAX_BYTES < 2**32
+
+
+class _GatherBounds(torch.overrides.TorchFunctionMode):
+    """Records ``(source rows along dim, largest index, index count)`` for
+    every index_select (the largest index is None on the meta device)."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func in (torch.index_select, torch.Tensor.index_select):
+            src, dim, idx = args[:3]
+            top = int(idx.max()) if idx.numel() and idx.device.type != "meta" else None
+            self.calls.append((src.shape[dim], top, idx.numel()))
+        return func(*args, **(kwargs or {}))
+
+
+class _AtenOps(torch.utils._python_dispatch.TorchDispatchMode):
+    """The aten ops a call runs, in order."""
+
+    def __init__(self):
+        super().__init__()
+        self.ops = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        self.ops.append(str(func))
+        return func(*args, **(kwargs or {}))
+
+
+def _aten_ops(fn) -> list:
+    with _AtenOps() as m:
+        fn()
+    return m.ops
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    """``t``'s bit patterns, so NaN payloads and -0.0 compare too."""
+    view = {4: torch.int32, 8: torch.int64, 2: torch.int16}[t.element_size()]
+    return t.view(view) if t.is_floating_point() else t
+
+
+class TestDeviceGatherWindows:
+    """torch-neuronx bounds-checks gather indices in float32
+    (aws-neuron/aws-neuron-sdk#1468), so an in-range index ``i`` raises when
+    ``float32(i) >= float32(N)``: the last row(s) of a source with N > 2^24
+    rows. Device gathers from such sources run in windows of
+    ``_GATHER_EXACT_ROWS`` rows with rebased indices (#134). Here the CPU
+    stands in for the device with 2^10-row windows, and every result must be
+    bitwise that of the one ``index_select``."""
+
+    W = 1 << 10
+
+    @pytest.fixture
+    def windows(self, monkeypatch):
+        import trntensor.quantum as q
+
+        monkeypatch.setattr(q, "_gather_in_windows", lambda t: True)  # CPU stands in
+        monkeypatch.setattr(q, "_GATHER_EXACT_ROWS", self.W)
+        return q
+
+    @classmethod
+    def _indices(cls, kind: str, n: int, g: torch.Generator) -> torch.Tensor:
+        if kind == "random":
+            return torch.randint(0, n, (3000,), generator=g)
+        if kind == "sorted":
+            return torch.randint(0, n, (3000,), generator=g).sort().values
+        if kind == "repeated":
+            return torch.tensor([n - 1, 0, n - 1, n - 1, 5, 5, n - 2] * 40)
+        if kind == "boundary":  # the last rows, and both sides of every window edge
+            edges = [e + d for e in range(cls.W, n, cls.W) for d in (-2, -1, 0, 1) if e + d < n]
+            return torch.tensor([n - 1, n - 2, 0, *edges, n - 1])
+        if kind == "boundary-sorted":
+            return cls._indices("boundary", n, g).sort().values
+        raise ValueError(kind)
+
+    @staticmethod
+    def _source(shape, g, dtype=torch.float32):
+        src = torch.randn(*shape, generator=g).to(dtype)
+        if dtype.is_floating_point:
+            flat = src.view(-1)
+            flat[-1], flat[-2], flat[0] = float("nan"), -0.0, float("inf")
+        return src
+
+    def _check(self, q, src, dim, idx):
+        with _GatherBounds() as m:
+            got = q._safe_index_select(src, dim, idx)
+        ref = src.index_select(dim, idx)
+        assert got.shape == ref.shape and got.dtype == ref.dtype
+        assert torch.equal(_bits(got), _bits(ref))
+        # No gather saw a source longer than a window or an index past it.
+        assert m.calls and all(rows <= self.W and top < self.W for rows, top, _ in m.calls)
+        return m.calls
+
+    @pytest.mark.parametrize(
+        "kind", ["random", "sorted", "repeated", "boundary", "boundary-sorted"]
+    )
+    @pytest.mark.parametrize("shape", [(1025,), (3 * 1024,), (5000,), (1025, 2), (5000, 3)])
+    def test_matches_index_select_bitwise(self, windows, shape, kind):
+        g = torch.Generator().manual_seed(shape[0] + len(shape))
+        src = self._source(shape, g)
+        idx = self._indices(kind, shape[0], g)
+        calls = self._check(windows, src, 0, idx)
+        touched = len(set((idx // self.W).tolist()))
+        assert len(calls) == touched  # one gather per window an index falls in
+
+    def test_sorted_runs_read_each_row_once(self, windows):
+        """In-order windows gather their own runs: the gathers add up to the output."""
+        g = torch.Generator().manual_seed(1)
+        src = self._source((5000, 2), g)
+        idx = self._indices("sorted", 5000, g)
+        calls = self._check(windows, src, 0, idx)
+        assert sum(k for *_, k in calls) == idx.numel()
+
+    def test_unsorted_gathers_whole_index_set_per_window(self, windows):
+        g = torch.Generator().manual_seed(2)
+        src = self._source((5000,), g)
+        idx = self._indices("random", 5000, g)
+        calls = self._check(windows, src, 0, idx)
+        assert [k for *_, k in calls] == [idx.numel()] * 5
+
+    @pytest.mark.parametrize("dtype", [torch.float64, torch.bfloat16, torch.float16, torch.int64])
+    def test_dtypes(self, windows, dtype):
+        g = torch.Generator().manual_seed(3)
+        src = self._source((3000, 2), g, dtype) if dtype.is_floating_point else None
+        if src is None:
+            src = torch.randint(-(2**62), 2**62, (3000, 2), generator=g, dtype=dtype)
+        for kind in ("random", "boundary-sorted"):
+            self._check(windows, src, 0, self._indices(kind, 3000, g))
+
+    @pytest.mark.parametrize("dim", [1, -1])
+    def test_other_dim(self, windows, dim):
+        g = torch.Generator().manual_seed(4)
+        src = self._source((3, 2500), g)
+        for kind in ("random", "boundary-sorted"):
+            self._check(windows, src, dim, self._indices(kind, 2500, g))
+
+    def test_index_forms(self, windows):
+        """int32 and 0-D indices, and an empty index, as the one op takes them."""
+        g = torch.Generator().manual_seed(5)
+        src = self._source((3000, 2), g)
+        self._check(windows, src, 0, torch.randint(0, 3000, (500,), generator=g, dtype=torch.int32))
+        self._check(windows, src, 0, torch.tensor(2999))
+        empty = torch.empty(0, dtype=torch.int64)
+        assert windows._safe_index_select(src, 0, empty).shape == (0, 2)
+
+    def test_errors_as_index_select(self, windows):
+        src = torch.randn(3000)
+        for bad in (torch.tensor([3000]), torch.tensor([0, -1]), torch.tensor([2999, 3001])):
+            with pytest.raises(IndexError, match="out of range"):
+                windows._safe_index_select(src, 0, bad)
+        with pytest.raises(IndexError, match="vector"):
+            windows._safe_index_select(src, 0, torch.tensor([[1, 2]]))
+        with pytest.raises(RuntimeError, match="int32 or int64"):
+            windows._safe_index_select(src, 0, torch.tensor([1.0]))
+
+    @staticmethod
+    def _sites(e, D, C):
+        n = e.shape[0]
+        pk = trntensor.pack_tril(e)
+        pw = trntensor.pack_density(D)
+        return {
+            "pack_tril": pk,
+            "unpack_tril": trntensor.unpack_tril(pk, n),
+            "pack_density": pw,
+            "unpack_packed": trntensor.unpack_packed(pw, n),
+            "df_coulomb": trntensor.df_coulomb(pk, D),
+            "df_coulomb_packed": trntensor.df_coulomb(pk, pw),
+            "df_exchange": trntensor.df_exchange(pk, C, alpha=2.0),
+            "ao_to_mo_packed": trntensor.ao_to_mo_transform(pk, C[:, :2], C[:, 2:]),
+        }
+
+    @pytest.mark.parametrize("blocks", [False, True])
+    def test_sites_bitwise(self, monkeypatch, blocks):
+        """Every #134 site, windowed (n² = 2304 and npair = 1176 rows, both past
+        the 1024-row window), gives the bits of the one-op run; with
+        ``blocks`` the #97 output blocks are on as well."""
+        import trntensor.quantum as q
+
+        old = trntensor.get_backend()
+        trntensor.set_backend("pytorch")
+        try:
+            n = 48
+            g = torch.Generator().manual_seed(6)
+            e = torch.randn(n, n, 3, generator=g)
+            e = e + e.transpose(0, 1)
+            D = torch.randn(n, n, generator=g)
+            D = D + D.T
+            C = torch.randn(n, 5, generator=g)
+            ref = self._sites(e, D, C)
+            monkeypatch.setattr(q, "_gather_in_windows", lambda t: True)
+            monkeypatch.setattr(q, "_GATHER_EXACT_ROWS", self.W)
+            if blocks:
+                monkeypatch.setattr(q, "_gather_in_blocks", lambda t: True)
+                monkeypatch.setattr(q, "_GATHER_MAX_BYTES", 4096)
+            with _GatherBounds() as m:
+                got = self._sites(e, D, C)
+        finally:
+            trntensor.set_backend(old)
+        for k in ref:
+            assert torch.equal(_bits(got[k]), _bits(ref[k])), k
+        assert all(rows <= self.W and top < self.W for rows, top, _ in m.calls)
+        # Each site gathered from a window of a longer source.
+        assert sum(rows < self.W for rows, *_ in m.calls) >= 5
+
+    # -- the one op stays the one op ----------------------------------------
+
+    def test_default_window_is_2_24(self):
+        import trntensor.quantum as q
+
+        assert q._GATHER_EXACT_ROWS == 1 << 24
+
+    def test_host_is_one_op(self, monkeypatch):
+        """The host never windows: one index_select, whatever the threshold."""
+        import trntensor.quantum as q
+
+        monkeypatch.setattr(q, "_GATHER_EXACT_ROWS", 16)
+        src, idx = torch.randn(100, 2), torch.tensor([99, 0, 98, 17])
+        assert not q._gather_windowed(src)
+        plain = _aten_ops(lambda: src.index_select(0, idx))
+        assert plain == ["aten.index_select.default"]
+        assert _aten_ops(lambda: q._safe_index_select(src, 0, idx)) == plain
+
+    @pytest.mark.parametrize("shape", [(5000,), (5000, 7), (1 << 12, 3)])
+    def test_small_device_source_is_one_op(self, monkeypatch, shape):
+        """At the default threshold a device-sized source (CPU standing in)
+        runs exactly the ops of ``src.index_select``, with the same bits."""
+        import trntensor.quantum as q
+
+        monkeypatch.setattr(q, "_gather_in_windows", lambda t: True)
+        g = torch.Generator().manual_seed(7)
+        src = torch.randn(*shape, generator=g)
+        idx = torch.randint(0, shape[0], (2000,), generator=g)
+        idx[0] = shape[0] - 1
+        assert not q._gather_windowed(src)
+        assert _aten_ops(lambda: q._safe_index_select(src, 0, idx)) == _aten_ops(
+            lambda: src.index_select(0, idx)
+        )
+        assert torch.equal(q._safe_index_select(src, 0, idx), src.index_select(0, idx))
+
+    def test_sites_one_gather_each_at_default_threshold(self, monkeypatch):
+        """Today's sizes (CPU standing in for the device): one gather per site,
+        no ``where`` or ``cat``."""
+        import trntensor.quantum as q
+
+        monkeypatch.setattr(q, "_gather_in_windows", lambda t: True)
+        n = 40
+        e = torch.randn(n, n, 3)
+        e = e + e.transpose(0, 1)
+        D = torch.randn(n, n)
+        D = D + D.T
+        pk, pw = trntensor.pack_tril(e), trntensor.pack_density(D)
+        for fn, wheres in (
+            (lambda: trntensor.pack_tril(e), 0),
+            (lambda: trntensor.unpack_tril(pk, n), 0),
+            (lambda: trntensor.pack_density(D), 1),  # its weights
+            (lambda: trntensor.unpack_packed(pw, n), 0),
+        ):
+            ops = _aten_ops(fn)
+            assert ops.count("aten.index_select.default") == 1
+            assert sum(o.startswith("aten.where") for o in ops) == wheres
+            assert not any(o.startswith(("aten.cat", "aten.narrow", "aten.slice")) for o in ops)
+        ops = _aten_ops(lambda: trntensor.df_coulomb(pk, D))
+        assert ops.count("aten.index_select.default") == 2  # pack D, unpack J
+
+    @pytest.mark.parametrize("cols", [(), (2,)])
+    def test_meta_device_at_default_threshold(self, cols):
+        """A non-CPU source (meta: shapes only, no patching): 2^24 rows is one
+        gather; 2^24 + 4096 rows is a 2^24-row window and a 4096-row one."""
+        import trntensor.quantum as q
+
+        n = 1 << 24
+        with _GatherBounds() as m:
+            q._safe_index_select(torch.empty(n, *cols, device="meta"), 0, torch.tensor([0, n - 1]))
+        assert [rows for rows, *_ in m.calls] == [n]
+        big = n + 4096
+        for idx in ([0, n - 1, n, big - 2, big - 1], [big - 1, 0, big - 2, n]):
+            with _GatherBounds() as m:
+                out = q._safe_index_select(
+                    torch.empty(big, *cols, device="meta"), 0, torch.tensor(idx)
+                )
+            assert [rows for rows, *_ in m.calls] == [n, 4096]
+            assert out.shape == (5 if len(idx) == 5 else 4, *cols) and out.is_meta
+
+    def test_pack_density_builds_window_indices_on_host(self, monkeypatch):
+        """A windowed ``pack_density`` builds its indices on the host (the
+        partition reads them there; on meta, a device-built index could not
+        be read back at all). Unwindowed, they stay on ``D``'s device."""
+        import trntensor.quantum as q
+
+        D = torch.empty(40, 40, device="meta")
+        assert trntensor.pack_density(D).shape == (820,)  # 1600 rows: one op
+        monkeypatch.setattr(q, "_GATHER_EXACT_ROWS", self.W)
+        with _GatherBounds() as m:
+            assert trntensor.pack_density(D).shape == (820,)
+        assert [rows for rows, *_ in m.calls] == [self.W, 1600 - self.W]
+
+    @pytest.mark.parametrize("cols", [(), (2,)])
+    def test_device_test_shape_on_host(self, monkeypatch, cols):
+        """The device test's case at the default threshold, the CPU standing in:
+        N = 2^24 + 4096 rows, indices including N-1 and N-2 (the rows
+        torch-neuronx rejects) and both sides of 2^24."""
+        import trntensor.quantum as q
+
+        g = torch.Generator().manual_seed(8)
+        n = (1 << 24) + 4096
+        src = torch.randn(n, *cols, generator=g)
+        edge = [n - 1, n - 2, (1 << 24) - 1, 1 << 24, 0]
+        rand = torch.randint(0, n, (4000,), generator=g)
+        with _GatherBounds() as m:
+            q._safe_index_select(src, 0, rand)
+        assert len(m.calls) == 1  # the host: one op
+        monkeypatch.setattr(q, "_gather_in_windows", lambda t: True)
+        for idx in (
+            torch.cat([torch.tensor(edge), rand]),
+            torch.cat([torch.tensor(edge), rand]).sort().values,
+        ):
+            with _GatherBounds() as m:
+                got = q._safe_index_select(src, 0, idx)
+            assert torch.equal(_bits(got), _bits(src.index_select(0, idx)))
+            assert [rows for rows, *_ in m.calls] == [1 << 24, 4096]

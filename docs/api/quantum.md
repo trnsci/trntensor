@@ -132,7 +132,13 @@ B = trntensor.ao_to_mo_transform(cderi, C_occ_d, C_vir_d)  # cderi: host (naux, 
 ```
 
 - `trntensor.pack_tril(eri)` and `trntensor.unpack_tril(eri_packed, nbasis)`
-  convert between the layouts (one `index_select` each, exact).
+  convert between the layouts (one `index_select` each, exact). On a device,
+  a source of more than 2^24 rows (nbasis > 4096 for `pack_tril`, > 5792 for
+  `unpack_tril`) is gathered in windows of 2^24 rows, because torch-neuronx
+  rejects in-range indices near the end of such a source
+  (aws-neuron/aws-neuron-sdk#1468, #134). The same applies to the `D` and `J`
+  gathers of `df_coulomb` and the packed-row gather of `df_exchange`'s aten
+  route.
 - **A host `eri` with device `C_occ` is uploaded to `C_occ`'s device**, in the
   layout given. The result stays on the device.
 - On the native path, `"auto"` sends packed device integrals to
