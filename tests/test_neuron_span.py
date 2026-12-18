@@ -114,6 +114,11 @@ def test_ao_to_mo_contiguous_route_blocks(lowered, monkeypatch):
     ref = torch.einsum(
         "na,inP->iaP", C_vir.double(), torch.einsum("mi,mnP->inP", C_occ.double(), eri.double())
     )
-    out = quantum._ao_to_mo_contiguous_lhs(eri, C_occ, C_vir)
-    torch.testing.assert_close(out.double(), ref, rtol=1e-5, atol=1e-5)
+    out = quantum._ao_to_mo_contiguous_lhs(eri, C_occ, C_vir).double()
+    # fp32 over two K=128 contractions: |ref| reaches ~376 here, so an element
+    # near cancellation carries an absolute error set by the row scale, not by
+    # its own value. Scale atol to max|ref| and check the normwise error too.
+    scale = float(ref.abs().max())
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-6 * scale)
+    assert float((out - ref).norm() / ref.norm()) < 1e-6
     assert len(lowered) > 2  # the half-transform was blocked over K
