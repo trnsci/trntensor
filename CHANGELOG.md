@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`df_exchange` under `"auto"` now runs the kernels above 512 orbitals,
+  in column groups (#158).** Measured on Trn2 in window 12 at alkane30
+  (n_ao 730, naux 3526, packed fp32 `B` on the device, LNC=2), against the
+  blocked aten route:
+  - 2.66× faster warm at 730 orbitals (0.143 s against 0.381 s) and 2.48×
+    at 1024 (0.196 s against 0.486 s);
+  - 4.1 GB / 1.6 GB less allocated;
+  - K bitwise symmetric and bitwise equal across processes, with the NKI
+    trace cache on and off;
+  - error 1.7e-6 / 6.2e-6 of max |K| against fp64, inside 1e-5 but growing
+    with `nocc` (aten: 2.5e-7 / 6.8e-7). `TRNTENSOR_DF_EXCHANGE=aten` keeps
+    the aten route.
+
+  The first call compiles the grouped launch pair (74–84 s cold, about 0.5 s
+  with warm caches). The known caller above 512 orbitals is the DF-SCF
+  warm-up Fock build (trnsci/trnsci#196). `TRNTENSOR_REQUIRE_NKI=1` no
+  longer warns for these calls.
+
 - Device conformance: with the suite's floor at SDK 2.34 (#153), the
   `complex-linalg` `DEVICE_KNOWN` category is gone (#130). Complex
   `aten::_linalg_svd` / `_linalg_solve_ex` work on the device on 2.34: all 9
@@ -46,13 +64,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   groups chain through the same running partial Ks. Up to 512 orbitals the
   launches are unchanged.
   - `"auto"` keeps such calls on the aten route until the grouped launches
-    are measured on the device (#158). `set_backend("nki")` and
-    `TRNTENSOR_DF_EXCHANGE=trn2` run them. Before, forcing `trn2` above 512
-    orbitals asked a single launch for more than one PSUM bank.
+    are measured on the device (#158; now measured, see Changed).
+    `set_backend("nki")` and `TRNTENSOR_DF_EXCHANGE=trn2` run them. Before,
+    forcing `trn2` above 512 orbitals asked a single launch for more than one
+    PSUM bank.
 - **`TRNTENSOR_REQUIRE_NKI=1` now reports a `df_exchange` call that a kernel
-  limit sends to aten (#157).** This covers more than 512 orbitals under
-  `"auto"`, or no kernel tiling, for a call that would otherwise take the
-  kernels. It is a `UserWarning`, once per shape, not an error: no kernel
+  limit sends to aten (#157).** This covers no kernel tiling (and, before
+  #158, more than 512 orbitals under `"auto"`) for a call that would
+  otherwise take the kernels. It is a `UserWarning`, once per shape, not an error: no kernel
   failed, and the aten route computes the same K. Before, such a call
   passed silently.
 

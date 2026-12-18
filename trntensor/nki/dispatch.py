@@ -2621,13 +2621,14 @@ def _df_exchange_route(B: torch.Tensor, nocc: int, nbasis: int) -> str:
     'trn2' needs the native path, NKI in use and a kernel tiling
     (``df_half_tiling`` at the launch width of :func:`_df_occ_groups`: an aux
     chunk width ≤ 512 and an SBUF fit). Under ``"auto"`` it also needs ``B``
-    on the device, ``nocc·nbasis²·naux ≥ _DF_EXCHANGE_MIN_MACS`` and
-    ``nocc ≤ 512``; ``set_backend("nki")`` drops those three. Above 512
-    orbitals the kernels run in column groups, which ``"auto"`` leaves to
-    aten until they are measured on the device (#157, #158).
+    on the device and ``nocc·nbasis²·naux ≥ _DF_EXCHANGE_MIN_MACS``;
+    ``set_backend("nki")`` drops those two. Above 512 orbitals the kernels
+    run in column groups (#157), under ``"auto"`` too since they were
+    measured on Trn2 (#158: 2.66× / 2.48× faster warm than the blocked aten
+    route at 730 / 1024 orbitals, less memory, bitwise repeatable).
     ``TRNTENSOR_DF_EXCHANGE=auto|trn2|aten`` overrides. Under
     ``TRNTENSOR_REQUIRE_NKI=1`` a call that ``"auto"`` would otherwise give
-    the kernels, sent to aten by the tiling or the 512-orbital limit, warns.
+    the kernels, sent to aten because no tiling fits, warns.
     """
     if not (_use_nki() and HAS_NKI) or not _on_native_path():
         return "aten"
@@ -2641,7 +2642,7 @@ def _df_exchange_route(B: torch.Tensor, nocc: int, nbasis: int) -> str:
     naux = B.shape[1]
     if naux == 0 or nocc == 0:  # nothing to tile (df_half_tiling divides by naux)
         return "aten"
-    groups, width = _df_occ_groups(nocc)
+    _groups, width = _df_occ_groups(nocc)
     forced = _nki_forced()
     big = nocc * nbasis**2 * naux >= _DF_EXCHANGE_MIN_MACS
     wanted = forced or (big and B.device.type == _NEURON_DEVICE)
@@ -2657,16 +2658,6 @@ def _df_exchange_route(B: torch.Tensor, nocc: int, nbasis: int) -> str:
     if forced:
         return "trn2"
     if ("dfk", tuple(B.shape), nocc) in _native_kernel_failed or not wanted:
-        return "aten"
-    if groups > 1:
-        _note_df_exchange_limit(
-            B,
-            nocc,
-            f"C_occ has {nocc} columns, over the {_DF_OCC_PER_LAUNCH} of one kernel launch, "
-            f'and "auto" does not yet run the kernels in column groups ({groups} of {width}; '
-            "not yet measured on the device, trnsci/trntensor#158). "
-            'TRNTENSOR_DF_EXCHANGE=trn2 or set_backend("nki") runs them',
-        )
         return "aten"
     return "trn2"
 
