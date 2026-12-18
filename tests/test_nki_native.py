@@ -432,6 +432,40 @@ class TestNativeTrn2Kernels:
         ref = 2.0 * torch.einsum("imP,inP->mn", X, X)
         assert float((K1.cpu().double() - ref).abs().max() / ref.abs().max()) < 1e-5
 
+    def test_df_exchange_auto_column_groups_on_device(self, monkeypatch):
+        """#158: under "auto", device-resident packed B with more than 512
+        orbitals takes the kernels in column groups (600 → 2 × 300). K matches
+        the host fp64 K, repeated calls give the same bits, and the
+        TRNTENSOR_DF_EXCHANGE=aten opt-out agrees."""
+        import trntensor
+        from trntensor.nki import dispatch
+
+        prev = trntensor.get_backend()
+        trntensor.set_backend("auto")
+        try:
+            nbasis, nocc, naux = 128, 600, 256
+            g = torch.Generator().manual_seed(158)
+            eri = torch.randn(nbasis, nbasis, naux, generator=g, dtype=torch.float64) * 0.1
+            eri = 0.5 * (eri + eri.transpose(0, 1))
+            C = torch.randn(nbasis, nocc, generator=g, dtype=torch.float64) / nbasis**0.5
+            B = trntensor.pack_tril(eri).float().to("neuron")
+            Cd = C.float().to("neuron")
+            assert dispatch._df_exchange_route(B, nocc, nbasis) == "trn2"
+            K1 = trntensor.df_exchange(B, Cd, alpha=2.0)
+            K2 = trntensor.df_exchange(B, Cd, alpha=2.0)
+            monkeypatch.setenv("TRNTENSOR_DF_EXCHANGE", "aten")
+            Ka = trntensor.df_exchange(B, Cd, alpha=2.0)
+        finally:
+            trntensor.set_backend(prev)
+        assert K1.device.type == "neuron" and K1.shape == (nbasis, nbasis)
+        K = K1.cpu().double()
+        assert torch.equal(K1.cpu(), K2.cpu())
+        assert torch.equal(K, K.T)
+        X = torch.einsum("li,lnP->inP", C, eri)
+        ref = 2.0 * torch.einsum("imP,inP->mn", X, X)
+        assert float((K - ref).abs().max() / ref.abs().max()) < 1e-5
+        assert float((Ka.cpu().double() - ref).abs().max() / ref.abs().max()) < 1e-5
+
     @pytest.mark.parametrize("nbasis,naux", [(64, 300), (250, 1206)])
     def test_df_coulomb_kernels_match_reference(self, nbasis, naux):
         import trntensor

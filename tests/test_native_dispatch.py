@@ -987,25 +987,41 @@ class TestPublicApiOnNativePath:
         for a in range(aux_groups):
             assert torch.equal(torch.cat(seen[a * groups : (a + 1) * groups], dim=1), padded)
 
-    def test_df_exchange_auto_over_512_orbitals_runs_aten_and_says_so(
+    def test_df_exchange_auto_over_512_orbitals_runs_the_column_groups(
         self, native_host, monkeypatch
     ):
-        """#157: under "auto" a device-resident call over 512 orbitals runs the
-        (blocked) aten route; TRNTENSOR_REQUIRE_NKI=1 warns once instead of
-        passing silently, and does not raise."""
-        _install_ops(monkeypatch, native_host)  # any kernel launch fails the test
+        """#158: under "auto" a device-resident call over 512 orbitals runs the
+        kernels in column groups (measured on Trn2: faster than the blocked
+        aten route, less memory, bitwise repeatable), with no warning under
+        TRNTENSOR_REQUIRE_NKI=1. TRNTENSOR_DF_EXCHANGE=aten still opts out."""
+        _install_ops(
+            monkeypatch,
+            native_host,
+            df_half_packed=_df_half_stand_in,
+            df_exchange_syrk=_df_syrk_stand_in,
+        )
         monkeypatch.setattr(dispatch, "_backend", "auto")
         monkeypatch.setattr(dispatch, "_df_exchange_limit_noted", set())
+        monkeypatch.setenv("TRNTENSOR_REQUIRE_NKI", "1")
         g = torch.Generator().manual_seed(7)
         eri = torch.randn(40, 40, 20, generator=g)
         eri = 0.5 * (eri + eri.transpose(0, 1))
         C = torch.randn(40, 600, generator=g) / 600**0.5  # 600·40²·20 MACs: over 1e7
-        with pytest.warns(UserWarning, match="600 columns, over the 512"):
-            out = trntensor.df_exchange(trntensor.pack_tril(eri), C, alpha=2.0)
-        assert native_host == []
+        B = trntensor.pack_tril(eri)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = trntensor.df_exchange(B, C, alpha=2.0)
+            again = trntensor.df_exchange(B, C, alpha=2.0)
+        assert [c[0] for c in native_host] == ["df_half_packed", "df_exchange_syrk"] * 4
+        assert torch.equal(out, again)
         X = torch.einsum("li,lnP->inP", C.double(), eri.double())
         ref = 2.0 * torch.einsum("imP,inP->mn", X, X)
         assert float((out.double() - ref).abs().max()) <= 1e-5 * float(ref.abs().max())
+        native_host.clear()
+        monkeypatch.setenv("TRNTENSOR_DF_EXCHANGE", "aten")
+        opt_out = trntensor.df_exchange(B, C, alpha=2.0)
+        assert native_host == []
+        assert float((opt_out.double() - ref).abs().max()) <= 1e-5 * float(ref.abs().max())
 
     @pytest.mark.parametrize("nbasis", [30, 40])
     def test_df_coulomb_routes_to_the_two_ops(self, native_host, monkeypatch, nbasis):
@@ -1098,7 +1114,7 @@ class TestPublicApiOnNativePath:
         dev = torch.empty(npair, 1206, device="meta")
         assert dispatch._df_exchange_route(dev, 41, 256) == "trn2"
         assert dispatch._df_exchange_route(torch.empty(npair, 1206), 41, 256) == "aten"
-        assert dispatch._df_exchange_route(dev, 513, 256) == "aten"
+        assert dispatch._df_exchange_route(dev, 513, 256) == "trn2"  # column groups (#158)
         # Empty aux or occupied dim: aten (df_half_tiling raised ZeroDivisionError).
         assert dispatch._df_exchange_route(torch.empty(npair, 0, device="meta"), 41, 256) == "aten"
         assert dispatch._df_exchange_route(dev, 0, 256) == "aten"
@@ -1121,13 +1137,16 @@ class TestPublicApiOnNativePath:
             monkeypatch.delenv(var, raising=False)
 
     def test_df_exchange_route_over_512_orbitals(self, monkeypatch):
-        """#157: "auto" keeps aten above 512 orbitals (the column groups are
-        not measured on the device yet, #158); set_backend("nki") and
-        TRNTENSOR_DF_EXCHANGE=trn2 take the kernels, in column groups."""
+        """#158: "auto" takes the kernels above 512 orbitals too, in column
+        groups, as set_backend("nki") and TRNTENSOR_DF_EXCHANGE=trn2 do;
+        TRNTENSOR_DF_EXCHANGE=aten opts out."""
         self._route_setup(monkeypatch)
         npair = 256 * 257 // 2
         dev = torch.empty(npair, 1206, device="meta")
         assert dispatch._df_exchange_route(dev, 512, 256) == "trn2"
+        assert dispatch._df_exchange_route(dev, 730, 256) == "trn2"
+        assert dispatch._df_exchange_route(dev, 2000, 256) == "trn2"
+        monkeypatch.setenv("TRNTENSOR_DF_EXCHANGE", "aten")
         assert dispatch._df_exchange_route(dev, 730, 256) == "aten"
         monkeypatch.setenv("TRNTENSOR_DF_EXCHANGE", "trn2")
         assert dispatch._df_exchange_route(dev, 730, 256) == "trn2"
@@ -1158,19 +1177,15 @@ class TestPublicApiOnNativePath:
     def test_df_exchange_limits_warn_under_require_nki(self, monkeypatch):
         """#157: TRNTENSOR_REQUIRE_NKI=1 reports a call that "auto" would give
         the kernels but a limit sends to aten (once per shape, a warning: no
-        kernel failed). Calls the kernels would not take anyway stay silent."""
+        kernel failed). Calls the kernels would not take anyway stay silent.
+        Over 512 orbitals is no longer such a limit (#158)."""
         self._route_setup(monkeypatch)
         npair = 256 * 257 // 2
         dev = torch.empty(npair, 1206, device="meta")
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            assert dispatch._df_exchange_route(dev, 730, 256) == "aten"  # no REQUIRE_NKI
         monkeypatch.setenv("TRNTENSOR_REQUIRE_NKI", "1")
-        with pytest.warns(UserWarning, match=r"730 columns, over the 512.*does not raise"):
-            assert dispatch._df_exchange_route(dev, 730, 256) == "aten"
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            assert dispatch._df_exchange_route(dev, 730, 256) == "aten"  # once per shape
+            assert dispatch._df_exchange_route(dev, 730, 256) == "trn2"  # column groups
             # Host B, or below the size threshold: "auto" gives these aten anyway.
             assert dispatch._df_exchange_route(torch.empty(npair, 1206), 731, 256) == "aten"
             small = torch.empty(300, 2, device="meta")

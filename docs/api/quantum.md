@@ -344,16 +344,15 @@ K = trntensor.df_exchange(B_d, C_occ_d, alpha=2.0)
     per column group of at most 512 even orbitals, and every group adds into
     the same running partial Ks (#157). For example, 730 columns run as
     2 groups of 366. Each group gathers `B` again.
-  - `"auto"` uses the kernels for device-resident `B` with `nocc ≤ 512`
-    once `nocc·nbasis²·naux` reaches 1e7 multiply-adds. Above 512 orbitals
-    `"auto"` runs aten until the column groups are measured on the device
-    (#158). `set_backend("nki")` and `TRNTENSOR_DF_EXCHANGE=trn2` run
-    them. `TRNTENSOR_DF_EXCHANGE=auto|trn2|aten` overrides the choice.
+  - `"auto"` uses the kernels for device-resident `B` once
+    `nocc·nbasis²·naux` reaches 1e7 multiply-adds, in column groups above
+    512 orbitals (#158). `TRNTENSOR_DF_EXCHANGE=auto|trn2|aten` overrides
+    the choice; `aten` is the opt-out.
   - Under `TRNTENSOR_REQUIRE_NKI=1`, a call that `"auto"` would give the
-    kernels but that a limit sends to aten (no tiling fits, or more than 512
-    orbitals) warns once per shape. It does not raise, because no kernel
-    failed and the aten route computes the same K.
-- **Otherwise (CPU, small problems, and over 512 orbitals under `"auto"`)**:
+    kernels but that a limit sends to aten (no tiling fits) warns once per
+    shape. It does not raise, because no kernel failed and the aten route
+    computes the same K.
+- **Otherwise (CPU, small problems)**:
   aten on `B`'s device, blocked over the aux index (#157). The block width
   `w` keeps the block's gathered square (`nbasis²·w`) and its `X` block
   (`nbasis·nocc·w`) within 1 GiB each. Per block, the gathered square is
@@ -418,11 +417,39 @@ max |K| against float64.
 - Without the `Xt[P, g, i, v]` store layout (ν innermost, 64-byte DMA
   writes) the same call took 488 ms.
 
+### Column groups above 512 orbitals (window 12, #158)
+
+Trn2, SDK 2.34, LNC=2, one logical core, eager. alkane30: packed fp32 `B`
+of 266815 × 3526 on the device, n_ao 730. `C` of 730 columns is the minao
+factor; 1024 is a seeded synthetic factor at the 2 × 512 limit. Error is
+max |ΔK| / max |K| against host fp64 from the same fp32 inputs; memory is
+the allocator peak.
+
+| route | nocc | plan | first call, cold | first call, caches warm | warm median | error | peak alloc |
+|---|---|---|---|---|---|---|---|
+| kernels | 730 | 2 groups × 366, 8 + 8 launches | 74 s | 0.48 s | **0.143 s** | 1.7e-6 | 9.6 GB |
+| aten | 730 | 8 blocks of 441 | 216 s | 8.0 s | 0.381 s | 2.5e-7 | 13.7 GB |
+| kernels | 1024 | 2 groups × 512, 8 + 8 launches | 84 s | 0.55 s | **0.196 s** | 6.2e-6 | 11.9 GB |
+| aten | 1024 | 10 blocks of 353 | 192 s | — | 0.486 s | 6.8e-7 | 13.5 GB |
+
+- The kernels are 2.66× faster warm at 730 and 2.48× at 1024, and use less
+  memory. K is bitwise symmetric and bitwise equal across processes, with
+  the NKI trace cache on and off. So `"auto"` takes them.
+- The repeated gather of `B` per column group does not dominate at these
+  widths, so the in-kernel alternative (one gather for all groups) is not
+  needed yet.
+
 ### Current limitations
 
 - One launch takes at most 512 orbitals (one PSUM bank of the stage-1
   output). Wider `C_occ` runs as column groups, each of which gathers `B`
-  again (#157). `"auto"` does not use the column groups yet (#158).
+  again (#157).
+- The kernels' error grows with `nocc`, because each K entry sums more fp32
+  products: about 2e-7 to 1.5e-6 of max |K| up to 161 orbitals, 1.7e-6 at
+  730 and 6.2e-6 at 1024 (window 12, below). The blocked aten route measured
+  2.5e-7 and 6.8e-7 at those two widths. For more than about 1000 orbitals
+  where that margin matters, `TRNTENSOR_DF_EXCHANGE=aten` keeps the aten
+  route.
 - The gather indices are 32-bit: `npair·naux / gcd(naux, width)` must stay
   below 2^31, which limits the chunk widths for very large `B`.
 - The kernels run the Tensor Engine in fp32, which is what bounds them now.
