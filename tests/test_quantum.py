@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import trntensor
 from trntensor.quantum import _cpu_mp2_energy
@@ -205,6 +206,25 @@ class TestPackedAoToMo:
             trntensor.ao_to_mo_transform(torch.randn(6, 6, 4), torch.randn(5, 2), C)
 
 
+class _AtenOutputs(TorchDispatchMode):
+    """Records ``(op name, output bytes)`` of every aten op run under it whose
+    output is a new allocation (views of an input are skipped)."""
+
+    def __init__(self):
+        super().__init__()
+        self.ops = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        out = func(*args, **kwargs)
+        ins = [*args, *kwargs.values()]
+        held = {t.untyped_storage().data_ptr() for t in ins if isinstance(t, torch.Tensor)}
+        for t in out if isinstance(out, (tuple, list)) else (out,):
+            if isinstance(t, torch.Tensor) and t.untyped_storage().data_ptr() not in held:
+                self.ops.append((str(func), t.numel() * t.element_size()))
+        return out
+
+
 class TestDfExchange:
     """#60: K = Σ_{iP} X X^T from packed (μ≥ν) integrals."""
 
@@ -228,14 +248,168 @@ class TestDfExchange:
         assert out.shape == (13, 13)
         torch.testing.assert_close(out, 2.0 * K)
 
-    def test_gather_blocks(self, monkeypatch):
-        """Several ν blocks of gathered rows give the same K."""
+    @pytest.mark.parametrize("layout", ["packed", "full"])
+    @pytest.mark.parametrize(
+        "budget",
+        [
+            20 * 20 * 8 * 4,  # aux blocks of 4 (9 = 3 + 3 + 3 after evening out)
+            20 * 20 * 8,  # one aux column per block
+            20 * 20 * 8 // 3,  # one column passes the budget: ν-split gathers too
+        ],
+    )
+    def test_gather_blocks(self, monkeypatch, budget, layout):
+        """Aux blocks, and ν-split gathers within one, give the same K."""
         import trntensor
         import trntensor.quantum as q
 
         eri, C, K = self._case(n=20, naux=9, nocc=3, seed=1)
-        monkeypatch.setattr(q, "_DF_K_GATHER_BYTES", 20 * 9 * 8 * 3)
-        torch.testing.assert_close(trntensor.df_exchange(trntensor.pack_tril(eri), C), K)
+        monkeypatch.setattr(q, "_DF_K_GATHER_BYTES", budget)
+        B = trntensor.pack_tril(eri) if layout == "packed" else eri
+        torch.testing.assert_close(trntensor.df_exchange(B, C), K)
+
+    def test_block_plan(self, monkeypatch):
+        """``_df_k_blocks`` is a pure function of the shapes (#157)."""
+        import trntensor.quantum as q
+
+        # alkane30, the #157 shape: 8 aux blocks of 441 (the last 439), each
+        # 0.88 GiB of gathered square and of X; one gather per block.
+        assert q._df_k_blocks(730, 730, 3526, 4) == (441, 833)
+        # The SCF iterations' nocc=121 gets the same blocks (the square dominates).
+        assert q._df_k_blocks(730, 121, 3526, 4) == (441, 833)
+        # Small problems are one block: the former single GEMM.
+        assert q._df_k_blocks(250, 41, 1206, 4)[0] == 1206
+        # A C_occ wider than nbasis sizes the blocks by X.
+        assert q._df_k_blocks(2000, 8000, 1000, 4)[0] == 16
+        assert q._df_k_blocks(2000, 2000, 1000, 4)[0] == 67  # 15 blocks, the last 62
+        # Evened out: 10 columns of at most 3 per block -> 4 blocks of 3.
+        monkeypatch.setattr(q, "_DF_K_GATHER_BYTES", 3 * 8)
+        assert q._df_k_blocks(1, 1, 10, 8) == (3, 1)
+        # One column past the budget: ν rows split as well.
+        monkeypatch.setattr(q, "_DF_K_GATHER_BYTES", 1000)
+        assert q._df_k_blocks(20, 3, 9, 8) == (1, 6)
+
+    @staticmethod
+    def _working_set_case(form):
+        import trntensor
+
+        n, nocc, naux = 24, 24, 64
+        g = torch.Generator().manual_seed(2)
+        eri = torch.randn(n, n, naux, generator=g, dtype=torch.float64)
+        eri = 0.5 * (eri + eri.transpose(0, 1))
+        C = torch.randn(n, nocc, generator=g, dtype=torch.float64)
+        B = trntensor.pack_tril(eri) if form == "packed" else eri
+        return n, nocc, naux, eri, C, B
+
+    @pytest.mark.parametrize("form", ["packed", "cderi", "full"])
+    def test_aux_blocks_bound_the_working_set(self, monkeypatch, form):
+        """#157: with a budget of 8 aux columns, no aten op on the aten route
+        outputs more than the budget. X (nbasis·nocc·naux, here 8x the budget)
+        is never materialised or concatenated, and one K GEMM runs per block.
+        (The former form built X whole: at 730 / 730 / 3526 fp32, 7.5 GB.)"""
+        import trntensor
+        import trntensor.quantum as q
+
+        n, nocc, naux, eri, C, B = self._working_set_case("full" if form == "full" else "packed")
+        if form == "cderi":
+            B = B.T.contiguous()
+        budget = n * n * 8 * 8
+        monkeypatch.setattr(q, "_DF_K_GATHER_BYTES", budget)
+        assert n * nocc * naux * 8 == 8 * budget
+        with _AtenOutputs() as rec:
+            K = trntensor.df_exchange(B, C, alpha=2.0)
+        assert max(nbytes for _f, nbytes in rec.ops) <= budget
+        names = [f for f, _ in rec.ops]
+        assert "aten.cat.default" not in names
+        assert names.count("aten.mm.default") == naux // 8  # the K GEMMs
+        X = torch.einsum("li,lnP->inP", C, eri)
+        torch.testing.assert_close(K, 2.0 * torch.einsum("imP,inP->mn", X, X))
+
+    @pytest.mark.parametrize("layout", ["packed", "cderi", "full"])
+    def test_one_block_is_the_former_single_gemm(self, layout):
+        """When one block covers naux (everything up to ~1 GiB per
+        intermediate), the aten route is the former formulation bit for bit:
+        one gather of the square, one einsum, one GEMM ``Xm Xmᵀ``."""
+        import trntensor
+        from trntensor.nki.dispatch import _tril_rows
+
+        eri, C, _ = self._case(n=20, naux=9, nocc=5, seed=2)
+        e32, C32 = eri.float(), C.float()
+        pk = trntensor.pack_tril(e32)
+        B = {"packed": pk, "cderi": pk.T.contiguous(), "full": e32}[layout]
+        out = trntensor.df_exchange(B, C32, alpha=2.0)
+        if layout == "full":
+            X = torch.einsum("lvp,li->vip", e32, C32)
+        else:
+            src = pk if layout == "packed" else B.T  # df_exchange's (npair, naux) view
+            sq = src.index_select(0, _tril_rows(20).reshape(-1)).reshape(20, 20, 9)
+            X = torch.einsum("vlp,li->vip", sq, C32)
+        Xm = X.reshape(20, -1)
+        assert torch.equal(out, torch.matmul(Xm, Xm.T) * 2.0)
+
+    @staticmethod
+    def _gamma(k: int) -> float:
+        u = 2.0**-24  # fp32 unit roundoff
+        return k * u / (1 - k * u)
+
+    @pytest.mark.parametrize("form", ["packed", "full"])
+    def test_blocked_error_bound_vs_float64(self, monkeypatch, form):
+        """#157: the blocked fp32 K is within the a-priori componentwise bound
+
+            |K̂ - K| ≤ (2γ_n + γ_n² + (1 + γ_n)² γ_d) · |α| · A Aᵀ,
+            A = |C|ᵀ|B| as (nbasis, nocc·naux),  d = nocc·w + nblk - 1
+
+        of the float64 K of the same (fp32) inputs: γ_n for the half
+        transform's n-term sums, and depth ``d`` for the block GEMMs of
+        ``nocc·w`` terms added in ``nblk`` blocks. The former single GEMM had
+        ``d = nocc·naux``, so the bound is no looser (its blocks are shorter
+        sums). Both forms meet their bounds and agree within the two together.
+        """
+        import math
+
+        import trntensor
+        import trntensor.quantum as q
+
+        n, nocc, naux = 24, 24, 64
+        g = torch.Generator().manual_seed(9)
+        eri = torch.randn(n, n, naux, generator=g)
+        eri = 0.5 * (eri + eri.transpose(0, 1))
+        C = torch.randn(n, nocc, generator=g)
+        B = trntensor.pack_tril(eri) if form == "packed" else eri
+        e64, C64 = eri.double(), C.double()  # the fp32 inputs, exactly
+        X = torch.einsum("li,lnP->niP", C64, e64).reshape(n, -1)
+        K = 2.0 * X @ X.T
+        A = torch.einsum("li,lnP->niP", C64.abs(), e64.abs()).reshape(n, -1)
+        scale = 2.0 * A @ A.T
+        gn = self._gamma(n)
+
+        monkeypatch.setattr(q, "_DF_K_GATHER_BYTES", n * n * 4 * 7)
+        w, _nv = q._df_k_blocks(n, nocc, naux, 4)
+        nblk = math.ceil(naux / w)
+        assert nblk == 10 and w == 7  # 9 blocks of 7, the last one 1
+        Kb = trntensor.df_exchange(B, C, alpha=2.0).double()
+        gb = 2 * gn + gn**2 + (1 + gn) ** 2 * self._gamma(nocc * w + nblk - 1)
+        assert bool(((Kb - K).abs() <= gb * scale).all())
+        assert float((Kb - K).abs().max() / K.abs().max()) < 1e-6
+
+        monkeypatch.setattr(q, "_DF_K_GATHER_BYTES", 1 << 30)
+        assert q._df_k_blocks(n, nocc, naux, 4)[0] == naux
+        K1 = trntensor.df_exchange(B, C, alpha=2.0).double()
+        g1 = 2 * gn + gn**2 + (1 + gn) ** 2 * self._gamma(nocc * naux)
+        assert bool(((K1 - K).abs() <= g1 * scale).all())
+        assert bool(((Kb - K1).abs() <= (gb + g1) * scale).all())
+
+    @pytest.mark.parametrize("form", ["packed", "full"])
+    def test_blocked_is_deterministic(self, monkeypatch, form):
+        """Same inputs, same bits, run to run: the blocks are fixed by the
+        shapes and added in order."""
+        import trntensor
+        import trntensor.quantum as q
+
+        n, _nocc, _naux, _eri, C, B = self._working_set_case(form)
+        B, C = B.float(), C.float()
+        monkeypatch.setattr(q, "_DF_K_GATHER_BYTES", n * n * 4 * 5)
+        outs = [trntensor.df_exchange(B, C, alpha=2.0) for _ in range(3)]
+        assert all(torch.equal(outs[0], o) for o in outs[1:])
 
     def test_shape_errors(self):
         import trntensor
