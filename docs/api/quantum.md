@@ -345,12 +345,38 @@ K = trntensor.df_exchange(B_d, C_occ_d, alpha=2.0)
     pairs gave 44 tiles for 4686 rows; chunks of 256 in pairs, with the
     78-wide last chunk in the last group, give the minimum, 37. Where a
     divisor already reaches the minimum (n_ao = 250 and 490) it is kept.
-  - `"auto"` uses the kernels for device-resident `B` with `nocc ≤ 512`
-    once `nocc·nbasis²·naux` reaches 1e7 multiply-adds.
-    `TRNTENSOR_DF_EXCHANGE=auto|trn2|aten` overrides the choice.
-- **Otherwise (CPU, small problems)**: aten on `B`'s device. Blocks of rows
-  of the square are gathered (1 GiB at a time), half-transformed with one
-  einsum into `(ν, i, P)` order, and `K` is one GEMM.
+  - One launch takes at most 512 orbitals (one PSUM bank of `X` per aux
+    tile in the half transform). A wider `C_occ` runs the launch pair once
+    per column group of at most 512 even orbitals, and every group adds into
+    the same running partial Ks (#157). For example, 730 columns run as
+    2 groups of 366. Each group gathers `B` again.
+  - `"auto"` uses the kernels for device-resident `B` once
+    `nocc·nbasis²·naux` reaches 1e7 multiply-adds, in column groups above
+    512 orbitals (#158). `TRNTENSOR_DF_EXCHANGE=auto|trn2|aten` overrides
+    the choice; `aten` is the opt-out.
+  - Under `TRNTENSOR_REQUIRE_NKI=1`, a call that `"auto"` would give the
+    kernels but that a limit sends to aten (no tiling fits) warns once per
+    shape. It does not raise, because no kernel failed and the aten route
+    computes the same K.
+- **Otherwise (CPU, small problems)**:
+  aten on `B`'s device, blocked over the aux index (#157). The block width
+  `w` keeps the block's gathered square (`nbasis²·w`) and its `X` block
+  (`nbasis·nocc·w`) within 1 GiB each. Per block, the gathered square is
+  half-transformed with one einsum into `(ν, i, P)` order, and one GEMM
+  `X_b X_bᵀ` is added to `K`.
+  - The working set is one block plus `K`, at any naux and nocc. Before
+    #157 the `X` blocks were concatenated into the full
+    `nbasis·nocc·naux` `X`. At nbasis 730 / naux 3526 with 730 columns,
+    that `X` was 7.5 GB, and the call ran a 24 GB logical core out of HBM.
+    The same shape now runs as 8 blocks of 441 aux columns, each about
+    0.9 GB.
+  - The blocks are fixed by the shapes and added in order, so the result
+    is deterministic.
+  - When one block covers naux (up to about 1 GiB of gathered square), the
+    operations are those of the former single GEMM, bit for bit.
+  - Blocking shortens each fp32 sum from `nocc·naux` terms to `nocc·w`,
+    plus one add per block. The a-priori error bound is no looser than the
+    single GEMM's.
 
 ### Measured on Trn2
 
@@ -397,9 +423,39 @@ max |K| against float64.
 - Without the `Xt[P, g, i, v]` store layout (ν innermost, 64-byte DMA
   writes) the same call took 488 ms.
 
+### Column groups above 512 orbitals (window 12, #158)
+
+Trn2, SDK 2.34, LNC=2, one logical core, eager. alkane30: packed fp32 `B`
+of 266815 × 3526 on the device, n_ao 730. `C` of 730 columns is the minao
+factor; 1024 is a seeded synthetic factor at the 2 × 512 limit. Error is
+max |ΔK| / max |K| against host fp64 from the same fp32 inputs; memory is
+the allocator peak.
+
+| route | nocc | plan | first call, cold | first call, caches warm | warm median | error | peak alloc |
+|---|---|---|---|---|---|---|---|
+| kernels | 730 | 2 groups × 366, 8 + 8 launches | 74 s | 0.48 s | **0.143 s** | 1.7e-6 | 9.6 GB |
+| aten | 730 | 8 blocks of 441 | 216 s | 8.0 s | 0.381 s | 2.5e-7 | 13.7 GB |
+| kernels | 1024 | 2 groups × 512, 8 + 8 launches | 84 s | 0.55 s | **0.196 s** | 6.2e-6 | 11.9 GB |
+| aten | 1024 | 10 blocks of 353 | 192 s | — | 0.486 s | 6.8e-7 | 13.5 GB |
+
+- The kernels are 2.66× faster warm at 730 and 2.48× at 1024, and use less
+  memory. K is bitwise symmetric and bitwise equal across processes, with
+  the NKI trace cache on and off. So `"auto"` takes them.
+- The repeated gather of `B` per column group does not dominate at these
+  widths, so the in-kernel alternative (one gather for all groups) is not
+  needed yet.
+
 ### Current limitations
 
-- `nocc ≤ 512` (one PSUM bank of the stage-1 output).
+- One launch takes at most 512 orbitals (one PSUM bank of the stage-1
+  output). Wider `C_occ` runs as column groups, each of which gathers `B`
+  again (#157).
+- The kernels' error grows with `nocc`, because each K entry sums more fp32
+  products: about 2e-7 to 1.5e-6 of max |K| up to 161 orbitals, 1.7e-6 at
+  730 and 6.2e-6 at 1024 (window 12, below). The blocked aten route measured
+  2.5e-7 and 6.8e-7 at those two widths. For more than about 1000 orbitals
+  where that margin matters, `TRNTENSOR_DF_EXCHANGE=aten` keeps the aten
+  route.
 - The gather indices are 32-bit: `npair·naux / gcd(naux, width)` must stay
   below 2^31, which limits the chunk widths for very large `B`.
 - The kernels run the Tensor Engine in fp32, which is what bounds them now.

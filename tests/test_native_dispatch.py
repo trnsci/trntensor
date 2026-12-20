@@ -177,6 +177,41 @@ def _install_ops(monkeypatch, calls, **impls):
     monkeypatch.setattr(dispatch, "_native_ops", {n: wrap(n, f) for n, f in impls.items()})
 
 
+def _df_half_stand_in(eri_v, img, C_occ, nub=8, tp=0, tail=0):
+    """CPU stand-in for ``df_half_packed``: replays the batched gather from the
+    index images and half-transforms into ``Xt[P, g, i, v]``."""
+    npc, nvg = img.shape[0], img.shape[1]
+    w0, nbp = eri_v.shape[1], C_occ.shape[0]
+    tp = tp or w0
+    widths = [tp] * (npc - 1) + [tail or tp]
+    nvc, nkb = nbp // nvg, nbp // 128
+    assert img.dtype == torch.uint32 and img.shape == (npc, nvg, 128, nkb * nvc)
+    idx = img.view(torch.int32).long()
+    flat = eri_v.reshape(-1)
+    full = torch.empty(nbp, nbp, sum(widths))
+    for c, w in enumerate(widths):
+        for g in range(nvg):
+            for k in range(nkb):
+                for b in range(nvc // nub):
+                    blk = idx[c, g, :, k * nvc + b * nub : k * nvc + (b + 1) * nub]
+                    starts = blk.T.flatten() * w0
+                    rows = flat[starts[:, None] + torch.arange(w)].reshape(128, nub, w)
+                    v0 = g * nvc + b * nub
+                    full[k * 128 : (k + 1) * 128, v0 : v0 + nub, c * tp : c * tp + w] = rows
+    x = torch.einsum("li,lnP->Pin", C_occ, full)  # (P, i, ν)
+    return x.reshape(sum(widths), -1, nvg, nvc).permute(0, 2, 1, 3).contiguous()
+
+
+def _df_syrk_stand_in(xt, kin, banks=6):
+    """CPU stand-in for ``df_exchange_syrk``: adds ``X Xᵀ`` to the two partials
+    unevenly (their sum is what counts)."""
+    nr, nvg, nop, nvc = xt.shape
+    assert nop % 2 == 0  # nocc padded even for the program split
+    xm = xt.permute(1, 3, 0, 2).reshape(nvg * nvc, -1)
+    k = xm @ xm.T
+    return kin + torch.stack([0.25 * k, 0.75 * k])
+
+
 class TestDispatchPathSelection:
     def test_native_when_nki_op_and_device(self, monkeypatch):
         monkeypatch.setitem(sys.modules, "torch_neuronx", _fake_native_torch_neuronx())
@@ -877,36 +912,12 @@ class TestPublicApiOnNativePath:
         if tp:
             monkeypatch.setenv("TRNTENSOR_DF_K_TP", str(tp))
 
-        def half_op(eri_v, img, C_occ, nub=8, tp=0, tail=0):
-            npc, nvg = img.shape[0], img.shape[1]
-            w0, nbp = eri_v.shape[1], C_occ.shape[0]
-            tp = tp or w0
-            widths = [tp] * (npc - 1) + [tail or tp]
-            nvc, nkb = nbp // nvg, nbp // 128
-            assert img.dtype == torch.uint32 and img.shape == (npc, nvg, 128, nkb * nvc)
-            idx = img.view(torch.int32).long()
-            flat = eri_v.reshape(-1)
-            full = torch.empty(nbp, nbp, sum(widths))
-            for c, w in enumerate(widths):
-                for g in range(nvg):
-                    for k in range(nkb):
-                        for b in range(nvc // nub):
-                            blk = idx[c, g, :, k * nvc + b * nub : k * nvc + (b + 1) * nub]
-                            starts = blk.T.flatten() * w0
-                            rows = flat[starts[:, None] + torch.arange(w)].reshape(128, nub, w)
-                            v0 = g * nvc + b * nub
-                            full[k * 128 : (k + 1) * 128, v0 : v0 + nub, c * tp : c * tp + w] = rows
-            x = torch.einsum("li,lnP->Pin", C_occ, full)  # (P, i, ν)
-            return x.reshape(sum(widths), -1, nvg, nvc).permute(0, 2, 1, 3).contiguous()
-
-        def syrk_op(xt, kin, banks=6):
-            nr, nvg, nop, nvc = xt.shape
-            assert nop % 2 == 0  # nocc padded even for the program split
-            xm = xt.permute(1, 3, 0, 2).reshape(nvg * nvc, -1)
-            k = xm @ xm.T
-            return kin + torch.stack([0.25 * k, 0.75 * k])
-
-        _install_ops(monkeypatch, native_host, df_half_packed=half_op, df_exchange_syrk=syrk_op)
+        _install_ops(
+            monkeypatch,
+            native_host,
+            df_half_packed=_df_half_stand_in,
+            df_exchange_syrk=_df_syrk_stand_in,
+        )
         if group:  # one aux chunk per launch pair
             monkeypatch.setattr(dispatch, "df_group_chunks", lambda *a: group)
         g = torch.Generator().manual_seed(nbasis)
@@ -925,6 +936,92 @@ class TestPublicApiOnNativePath:
         assert [c[0] for c in native_host] == ["df_half_packed", "df_exchange_syrk"] * launches
         assert native_host[0][1]["nub"] == nub and native_host[0][1]["tp"] == tp
         assert native_host[-2][1]["tail"] == naux % tp
+
+    @pytest.mark.parametrize(
+        "nocc,naux,group",
+        [
+            (600, 6, 0),  # 2 column groups of 300
+            (513, 30, 0),  # 2 of 258: three zero orbitals pad the second
+            (1025, 6, 0),  # 3 of 342
+            (600, 600, 1),  # 2 aux groups (one chunk each), 2 column groups per aux group
+        ],
+    )
+    def test_df_exchange_column_groups_over_512_orbitals(
+        self, native_host, monkeypatch, nocc, naux, group
+    ):
+        """#157: over 512 orbitals (one PSUM bank of X per aux tile in the half
+        kernel) each aux group runs the launch pair once per column group of
+        at most 512 even orbitals, in column order, chaining the SYRK's running
+        partials; K is the reference K."""
+        nbasis = 40
+        seen = []
+
+        def half(eri_v, img, C_occ, **kw):
+            seen.append(C_occ)
+            return _df_half_stand_in(eri_v, img, C_occ, **kw)
+
+        _install_ops(
+            monkeypatch, native_host, df_half_packed=half, df_exchange_syrk=_df_syrk_stand_in
+        )
+        if group:
+            monkeypatch.setattr(dispatch, "df_group_chunks", lambda *a: group)
+        g = torch.Generator().manual_seed(nocc + naux)
+        eri = torch.randn(nbasis, nbasis, naux, generator=g)
+        eri = 0.5 * (eri + eri.transpose(0, 1))
+        C = torch.randn(nbasis, nocc, generator=g) / nocc**0.5
+        out = trntensor.df_exchange(trntensor.pack_tril(eri), C, alpha=2.0)
+        X = torch.einsum("li,lnP->inP", C.double(), eri.double())
+        ref = 2.0 * torch.einsum("imP,inP->mn", X, X)
+        assert float((out.double() - ref).abs().max()) <= 1e-5 * float(ref.abs().max())
+        groups, width = dispatch._df_occ_groups(nocc)
+        assert groups == -(-nocc // 512) > 1 and width % 2 == 0 and width <= 512
+        tp, _nub, _nvc = _kernels.df_half_tiling(naux, 128, width)
+        aux_groups = len(_kernels.df_groups(naux, tp, group)) if group else 1
+        assert [c[0] for c in native_host] == ["df_half_packed", "df_exchange_syrk"] * (
+            aux_groups * groups
+        )
+        assert all(c.shape == (128, width) and c.is_contiguous() for c in seen)
+        # Column groups in order, the same for every aux group: C, then zeros.
+        padded = torch.zeros(128, groups * width)
+        padded[:nbasis, :nocc] = C
+        for a in range(aux_groups):
+            assert torch.equal(torch.cat(seen[a * groups : (a + 1) * groups], dim=1), padded)
+
+    def test_df_exchange_auto_over_512_orbitals_runs_the_column_groups(
+        self, native_host, monkeypatch
+    ):
+        """#158: under "auto" a device-resident call over 512 orbitals runs the
+        kernels in column groups (measured on Trn2: faster than the blocked
+        aten route, less memory, bitwise repeatable), with no warning under
+        TRNTENSOR_REQUIRE_NKI=1. TRNTENSOR_DF_EXCHANGE=aten still opts out."""
+        _install_ops(
+            monkeypatch,
+            native_host,
+            df_half_packed=_df_half_stand_in,
+            df_exchange_syrk=_df_syrk_stand_in,
+        )
+        monkeypatch.setattr(dispatch, "_backend", "auto")
+        monkeypatch.setattr(dispatch, "_df_exchange_limit_noted", set())
+        monkeypatch.setenv("TRNTENSOR_REQUIRE_NKI", "1")
+        g = torch.Generator().manual_seed(7)
+        eri = torch.randn(40, 40, 20, generator=g)
+        eri = 0.5 * (eri + eri.transpose(0, 1))
+        C = torch.randn(40, 600, generator=g) / 600**0.5  # 600·40²·20 MACs: over 1e7
+        B = trntensor.pack_tril(eri)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = trntensor.df_exchange(B, C, alpha=2.0)
+            again = trntensor.df_exchange(B, C, alpha=2.0)
+        assert [c[0] for c in native_host] == ["df_half_packed", "df_exchange_syrk"] * 4
+        assert torch.equal(out, again)
+        X = torch.einsum("li,lnP->inP", C.double(), eri.double())
+        ref = 2.0 * torch.einsum("imP,inP->mn", X, X)
+        assert float((out.double() - ref).abs().max()) <= 1e-5 * float(ref.abs().max())
+        native_host.clear()
+        monkeypatch.setenv("TRNTENSOR_DF_EXCHANGE", "aten")
+        opt_out = trntensor.df_exchange(B, C, alpha=2.0)
+        assert native_host == []
+        assert float((opt_out.double() - ref).abs().max()) <= 1e-5 * float(ref.abs().max())
 
     @pytest.mark.parametrize("nbasis", [30, 40])
     def test_df_coulomb_routes_to_the_two_ops(self, native_host, monkeypatch, nbasis):
@@ -1017,7 +1114,7 @@ class TestPublicApiOnNativePath:
         dev = torch.empty(npair, 1206, device="meta")
         assert dispatch._df_exchange_route(dev, 41, 256) == "trn2"
         assert dispatch._df_exchange_route(torch.empty(npair, 1206), 41, 256) == "aten"
-        assert dispatch._df_exchange_route(dev, 513, 256) == "aten"
+        assert dispatch._df_exchange_route(dev, 513, 256) == "trn2"  # column groups (#158)
         # Empty aux or occupied dim: aten (df_half_tiling raised ZeroDivisionError).
         assert dispatch._df_exchange_route(torch.empty(npair, 0, device="meta"), 41, 256) == "aten"
         assert dispatch._df_exchange_route(dev, 0, 256) == "aten"
@@ -1026,6 +1123,79 @@ class TestPublicApiOnNativePath:
         monkeypatch.setenv("TRNTENSOR_DF_EXCHANGE", "bogus")
         with pytest.raises(ValueError):
             dispatch._df_exchange_route(dev, 41, 256)
+
+    def _route_setup(self, monkeypatch):
+        monkeypatch.setattr(dispatch, "HAS_NKI", True)
+        monkeypatch.setattr(dispatch, "_use_simulator", lambda: False)
+        monkeypatch.setattr(dispatch, "_use_nki", lambda: True)
+        monkeypatch.setattr(dispatch, "_dispatch_path", "native")
+        monkeypatch.setattr(dispatch, "_NEURON_DEVICE", "meta")
+        monkeypatch.setattr(dispatch, "_backend", "auto")
+        monkeypatch.setattr(dispatch, "_REQUIRE_NKI", False)
+        monkeypatch.setattr(dispatch, "_df_exchange_limit_noted", set())
+        for var in ("TRNTENSOR_FORCE_BACKEND", "TRNTENSOR_REQUIRE_NKI", "TRNTENSOR_DF_EXCHANGE"):
+            monkeypatch.delenv(var, raising=False)
+
+    def test_df_exchange_route_over_512_orbitals(self, monkeypatch):
+        """#158: "auto" takes the kernels above 512 orbitals too, in column
+        groups, as set_backend("nki") and TRNTENSOR_DF_EXCHANGE=trn2 do;
+        TRNTENSOR_DF_EXCHANGE=aten opts out."""
+        self._route_setup(monkeypatch)
+        npair = 256 * 257 // 2
+        dev = torch.empty(npair, 1206, device="meta")
+        assert dispatch._df_exchange_route(dev, 512, 256) == "trn2"
+        assert dispatch._df_exchange_route(dev, 730, 256) == "trn2"
+        assert dispatch._df_exchange_route(dev, 2000, 256) == "trn2"
+        monkeypatch.setenv("TRNTENSOR_DF_EXCHANGE", "aten")
+        assert dispatch._df_exchange_route(dev, 730, 256) == "aten"
+        monkeypatch.setenv("TRNTENSOR_DF_EXCHANGE", "trn2")
+        assert dispatch._df_exchange_route(dev, 730, 256) == "trn2"
+        monkeypatch.delenv("TRNTENSOR_DF_EXCHANGE")
+        monkeypatch.setattr(dispatch, "_backend", "nki")
+        assert dispatch._df_exchange_route(dev, 730, 256) == "trn2"
+        assert dispatch._df_exchange_route(dev, 2000, 256) == "trn2"
+
+    @pytest.mark.parametrize(
+        "nocc,groups,width",
+        [
+            (1, 1, 2),
+            (121, 1, 122),
+            (511, 1, 512),
+            (512, 1, 512),
+            (513, 2, 258),
+            (730, 2, 366),
+            (1024, 2, 512),
+            (1025, 3, 342),
+        ],
+    )
+    def test_df_occ_groups(self, nocc, groups, width):
+        """Fewest groups of at most 512 even orbitals; up to 512 the one launch
+        width of before (nocc rounded up to even)."""
+        assert dispatch._df_occ_groups(nocc) == (groups, width)
+        assert 0 <= groups * width - nocc < 2 * groups
+
+    def test_df_exchange_limits_warn_under_require_nki(self, monkeypatch):
+        """#157: TRNTENSOR_REQUIRE_NKI=1 reports a call that "auto" would give
+        the kernels but a limit sends to aten (once per shape, a warning: no
+        kernel failed). Calls the kernels would not take anyway stay silent.
+        Over 512 orbitals is no longer such a limit (#158)."""
+        self._route_setup(monkeypatch)
+        npair = 256 * 257 // 2
+        dev = torch.empty(npair, 1206, device="meta")
+        monkeypatch.setenv("TRNTENSOR_REQUIRE_NKI", "1")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert dispatch._df_exchange_route(dev, 730, 256) == "trn2"  # column groups
+            # Host B, or below the size threshold: "auto" gives these aten anyway.
+            assert dispatch._df_exchange_route(torch.empty(npair, 1206), 731, 256) == "aten"
+            small = torch.empty(300, 2, device="meta")
+            assert dispatch._df_exchange_route(small, 600, 24) == "aten"
+        monkeypatch.setattr(dispatch, "df_half_tiling", lambda *a, **k: None)
+        with pytest.warns(UserWarning, match="no df_half_packed_kernel tiling fits naux=1206"):
+            assert dispatch._df_exchange_route(dev, 41, 256) == "aten"
+        monkeypatch.setattr(dispatch, "_backend", "nki")
+        with pytest.warns(UserWarning, match="no df_half_packed_kernel tiling"):
+            assert dispatch._df_exchange_route(torch.empty(npair, 600), 41, 256) == "aten"
 
     @pytest.mark.parametrize(
         "naux,nb,nocc", [(1206, 256, 41), (2366, 512, 81), (4686, 1024, 161), (768, 256, 32)]
