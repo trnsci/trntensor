@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0] — 2026-12-20
+
 ### Changed
 
 - **`df_exchange` under `"auto"` now runs the kernels above 512 orbitals,
