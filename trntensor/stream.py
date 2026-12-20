@@ -102,22 +102,30 @@ def pack_density(D: torch.Tensor) -> torch.Tensor:
 
     On a NeuronCore the gather compiles as one op with npair indices, which
     at nbasis 1658 (1.4e6 pairs) ran for over 40 min (trnsolver#87): pass a
-    host ``D`` there (``D.cpu()``, a few MB) and upload the result.
+    host ``D`` there (``D.cpu()``, a few MB) and upload the result. Past 2^24
+    entries of ``D`` (nbasis > 4096) a device gather runs in row windows, with
+    the indices built on the host (#134).
     """
+    from .quantum import _gather_windowed, _safe_index_select
+
     n = D.shape[0]
-    r = torch.tril_indices(n, n, device=D.device)
-    w = torch.where(r[0] == r[1], 1.0, 2.0).to(D.dtype)
-    return D.reshape(-1).index_select(0, r[0] * n + r[1]) * w
+    flat = D.reshape(-1)
+    # A windowed gather partitions its indices on the host: build them there.
+    r = torch.tril_indices(n, n, device="cpu" if _gather_windowed(flat) else D.device)
+    w = torch.where(r[0] == r[1], 1.0, 2.0).to(D.dtype).to(D.device)
+    return _safe_index_select(flat, 0, r[0] * n + r[1]) * w
 
 
 @_dispatch._fp64_host_guard("unpack_packed")
 def unpack_packed(jp: torch.Tensor, nbasis: int) -> torch.Tensor:
     """Symmetric ``(nbasis, nbasis)`` from a packed ``(npair,)`` vector (on
-    its device; pass a host vector for large nbasis, see :func:`pack_density`)."""
+    its device; pass a host vector for large nbasis, see :func:`pack_density`).
+    Past 2^24 entries (nbasis > 5792) a device gather runs in row windows (#134)."""
     from .nki.dispatch import _tril_rows
+    from .quantum import _safe_index_select
 
-    idx = _tril_rows(nbasis).reshape(-1).to(jp.device)
-    return jp.index_select(0, idx).reshape(nbasis, nbasis)
+    idx = _tril_rows(nbasis).reshape(-1)  # host; uploaded, or windowed
+    return _safe_index_select(jp, 0, idx).reshape(nbasis, nbasis)
 
 
 def _is_memmap(x) -> bool:
