@@ -18,6 +18,10 @@ Run in a hardware window (trnsci/trntensor#138, MLIP exemplar trnsci/trnsci#170)
   ``nki`` (this kernel), ``fused`` (trntensor's PyTorch path on the device),
   ``per_path`` (the exemplar's per-path einsum reference, e3nn's formulation),
   and ``e3nn`` (the e3nn ``TensorProduct`` itself, when e3nn is importable).
+  ``per_path`` is opt-in (``TRNTENSOR_EQUIVARIANT_BENCH_VARIANTS=nki,fused,per_path,e3nn``):
+  its eager ``conv_tp`` run leaves the device unable to place the 4 GiB
+  operands of ``test_neuron_span_device.py`` later in the same process, even
+  with the allocator's cache released (#165).
 """
 
 from __future__ import annotations
@@ -326,8 +330,10 @@ def test_timing(atoms):
     # Optional subsets for long device runs: TRNTENSOR_EQUIVARIANT_BENCH_LAYERS=0,1,
     # TRNTENSOR_EQUIVARIANT_BENCH_VARIANTS=nki,fused,per_path,e3nn,
     # TRNTENSOR_EQUIVARIANT_BENCH_BLOCKS=conv_tp,symmetric_contraction.
+    # per_path is opt-in: run in the `-m neuron` suite, it makes the span tests
+    # fail with NRT_RESOURCE later in the same process (#165).
     layers = [int(v) for v in _bench_filter("TRNTENSOR_EQUIVARIANT_BENCH_LAYERS", "0,1")]
-    variants = _bench_filter("TRNTENSOR_EQUIVARIANT_BENCH_VARIANTS", "nki,fused,per_path,e3nn")
+    variants = _bench_filter("TRNTENSOR_EQUIVARIANT_BENCH_VARIANTS", "nki,fused,e3nn")
     blocks = _bench_filter("TRNTENSOR_EQUIVARIANT_BENCH_BLOCKS", "conv_tp,symmetric_contraction")
     for layer in layers:
         spec = mace_conv_tp_spec(layer)

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`pytest -m neuron` passes again as one process (#165).** The span tests in
+  `test_neuron_span_device.py` failed with `NRT_RESOURCE` when they ran after
+  `test_equivariant_neuron.py::test_timing` in the same process: 2 of 7 at
+  LNC=2 and 6 of 7 at LNC=1 in window 13. The trigger is the timing test's
+  `per_path` variant (the eager per-path einsum reference) for the layer-1
+  `conv_tp`, which leaves the device unable to place 4 GiB operands, even with
+  the allocator's cache released. `per_path` is now opt-in:
+  `TRNTENSOR_EQUIVARIANT_BENCH_VARIANTS=nki,fused,per_path,e3nn` restores it.
+  Test-only change; the library is unchanged.
+
 ## [0.29.0] — 2026-12-20
 
 ### Changed
