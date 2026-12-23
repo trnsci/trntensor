@@ -56,6 +56,21 @@ def pytest_addoption(parser):
     )
 
 
+# Tests that need 4 GiB device blocks run first in the session, on a device no
+# other test in the process has used. After other device work in the same
+# process (test_equivariant_neuron.py::test_timing, for one), the runtime can
+# fail those allocations with NRT_RESOURCE even with most of the logical core's
+# memory free, so a one-process `pytest -m neuron` failed them (#165). The file
+# releases the allocator's cache when it ends, for the programs loaded later.
+_RUN_FIRST = ("test_neuron_span_device.py",)
+
+
+def pytest_collection_modifyitems(config, items):
+    first = [item for item in items if item.path.name in _RUN_FIRST]
+    if first:
+        items[:] = first + [item for item in items if item.path.name not in _RUN_FIRST]
+
+
 def pytest_configure(config):
     config.addinivalue_line("markers", "neuron: requires Neuron hardware")
     config.addinivalue_line(
