@@ -60,7 +60,8 @@ def pytest_addoption(parser):
 # other test in the process has used. After other device work in the same
 # process (test_equivariant_neuron.py::test_timing, for one), the runtime can
 # fail those allocations with NRT_RESOURCE even with most of the logical core's
-# memory free, so a one-process `pytest -m neuron` failed them (#165).
+# memory free, so a one-process `pytest -m neuron` failed them (#165). The file
+# releases the allocator's cache when it ends, for the programs loaded later.
 _RUN_FIRST = ("test_neuron_span_device.py",)
 
 

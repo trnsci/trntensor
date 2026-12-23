@@ -53,6 +53,18 @@ def _free():
     gc.collect()
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _release_cache():
+    # These tests run first in the session (tests/conftest.py, #165) and leave
+    # most of the logical core's memory in the allocator's cache. Hand it back
+    # to the runtime, which needs it to load the later tests' programs.
+    yield
+    gc.collect()
+    empty_cache = getattr(getattr(torch, "neuron", None), "empty_cache", None)
+    if empty_cache is not None:
+        empty_cache()
+
+
 @pytest.fixture(params=["upload", "device"])
 def source(request):
     return request.param

@@ -15,7 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   6 of 7 at LNC=1 in window 13. After `test_equivariant_neuron.py::test_timing`,
   for one, the runtime could not place a 4 GiB block even with most of the
   logical core's memory free. `tests/conftest.py` now runs that file first in
-  the session. Test-only change; the library is unchanged.
+  the session, and the file releases the allocator's cache when it ends: kept,
+  that cache left too little device memory at LNC=1 to load the later tests'
+  programs. Test-only change; the library is unchanged.
 
 ## [0.29.0] — 2026-12-20
 
